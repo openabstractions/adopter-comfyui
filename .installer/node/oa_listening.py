@@ -13,7 +13,7 @@ the reported folder is its own. The report is removed when ComfyUI exits.
 add_model_folders() gives ComfyUI the picture-model folders OpenAbstractions
 Setup prepared: Setup names them in model-paths.json in the same folder, as
 one oa-models group of diffusion_models, text_encoders and vae folders
-(monitor/internal/setup/comfy_model_paths.go). Each folder is added to
+(monitor/internal/setup/model_paths.go). Each folder is added to
 ComfyUI's own search paths with folder_paths.add_model_folder_path; no file of
 ComfyUI or of the person is written.
 

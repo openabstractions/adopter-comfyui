@@ -20,7 +20,7 @@ import tempfile
 HERE=Path(__file__).resolve().parent
 SOURCES=('prepare_instance.c','hostfolder_action.c','instance_reader.h',
          'prepare_instance.rc','prepare_instance.manifest','build_installer.py','file_boundary.py')
-SHARED=('hostfolder_io.h','user_token.h','build_extension.py','extension.wxs','build_app.py','app.wxs')
+SHARED=('hostfolder_io.h','user_token.h','oa_records.h','build_extension.py','extension.wxs','build_app.py','app.wxs')
 DESKTOP_SOURCE=HERE.parent/'upstream'/'desktop-source.json'
 BACKEND_SOURCE=HERE.parent/'upstream'/'backend-amd-v1.json'
 DESKTOP_BUILD_INPUTS=('node','pnpm','electron','vc_redist','bootstrap_python','uv','backend','sdk','go')
@@ -1314,7 +1314,7 @@ def main(argv=None):
         if not (shared/name).is_file() or (shared/name).is_symlink():raise ValueError('missing selected shared header '+name)
     def conflicts():
         for parent in (HERE,out):
-            for name in ('user_token.h','hostfolder_io.h','native_windows.h'):
+            for name in ('user_token.h','hostfolder_io.h','oa_records.h','native_windows.h'):
                 if (parent/name).exists():raise ValueError('conflicting selected shared header '+name)
     identity=native_identity_source(shared)
     binding_pin=pin(args.desktop_binding)

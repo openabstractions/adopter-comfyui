@@ -4,6 +4,9 @@
 #include "prepare_instance.c"
 #include <msiquery.h>
 #include <shlwapi.h>
+/* FindRecords: extension.wxs reads the Panel's program and the recorded
+   folder with it. */
+#include <oa_records.h>
 
 /* The existing private MSI record owns the installed target. FileIdInfo comes
  * from the shared host-folder reader; removal never needs a live interpreter. */

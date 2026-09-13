@@ -25,6 +25,7 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 
 if __package__:
@@ -115,11 +116,23 @@ def write_manifest(folder, program):
         except (OSError, ValueError) as error:
             raise oa_interpreter.InterpreterError("The sealed application descriptor differs from its selected helper.") from error
         return path
-    temporary = path + ".tmp"
-    with open(temporary, "w", encoding="utf-8", newline="\n") as stream:
-        json.dump(manifest(program), stream, indent=2, ensure_ascii=False)
-        stream.write("\n")
-    os.replace(temporary, path)
+    # The MSI's setup and the Connect route can both write the descriptor. Each
+    # writer has its own temporary name beside it, flushed to disk before the
+    # one rename; a failed write or rename removes it and raises.
+    handle, temporary = tempfile.mkstemp(prefix=MANIFEST_NAME + ".", suffix=".writing", dir=folder)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(manifest(program), stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.remove(temporary)
+        except FileNotFoundError:
+            pass
+        raise
     return path
 
 
