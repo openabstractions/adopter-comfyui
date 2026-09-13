@@ -17,19 +17,32 @@ approved reasons are a finished task or freeing resources for the agent's
 next job. Shared model files and other agents' model leases keep their
 existing rules.
 
-The gateway exposes `backend.stop` through the existing application
-command for that starter. The connector forwards a cooperative request
+The connector's manifest restricts `backend.stop` to the starter with a
+starter-only RequestedPermission
+(`{"command":"backend.stop","caller":"starter"}`, architect ruling
+[2026-11-26](../../../decisions/RULING-2026-11-26-starter-command.md),
+facade FAC-M20). The gateway reads that declaration and lists and admits
+`backend.stop` for the starter and the Panel alone; another agent reads
+`not_permitted` with reason `start_receipt`. The OA build's backend offers no
+`backend.stop`. A job follows the same rule: `job.status` and
+`job.cancel` reach ComfyUI only for the agent whose call started the job, and
+name any other job `not_found` (FAC-M34). The person cancels a model set's
+downloads from the Panel's Activity. The connector forwards a cooperative request
 only to its freshly launched backend through the verified node channel.
 The node checks for open browser sessions when it receives the request
 and again before exiting. An accepted request reports `stop_requested`.
 
-Panel Stop selects the launcher occurrence shown on the Apps page. Its
-request carries the selected processes' PID and creation time. The
-connector and Panel serialize publication, request writing and cleanup on
-the same start record lock. A running predecessor node that reads only
-the former PID-only request format reaches the existing verified
-PID-and-creation fallback after the Panel or takeover grace period. Updated
-nodes require a matching launcher record and the exact target occurrence.
+The Panel's Stop calls `backend.stop` as the person (architect ruling
+[2026-11-26 person-call-marker](../../../decisions/RULING-2026-11-26-person-call-marker.md)).
+The gateway marks that call with `by_person` in its `_meta`, which the adapter reads as `call.by_person`, and the adapter
+lists the extension `by_person`. The adapter then asks the connector for the
+person's stop (control byte `H`). The connector sends the node
+`{"type":"person_stop","id","key"}` with the launch's key. The person's stop
+skips the in-use refusal. The node still drains the busy job and ends
+ComfyUI once its queue is empty. An agent's call sends
+`{"type":"agent_stop","id","key"}` (control byte `S`) and keeps the in-use
+refusal. The node answers both on `agent_stop_result`. After five minutes
+the Panel stops each recorded process by PID and creation time.
 
 ## Catalog connection and update
 
@@ -40,7 +53,7 @@ The 2026-11-11 Connect ruling used these exact messages:
 
 The 2026-11-12 upgrade ruling used "ComfyUI's OpenAbstractions integration was updated with OpenAbstractions <version>". Undo restores the previous pinned connector while its entry is kept.
 
-The original Setup maintenance owner is `monitor/setup_comfy_maintenance.go`. Its expectation is recorded in `comfyui-integration.json` in Setup's config folder for the kept, enabled `comfyui` entry. It waits while the application's programs run.
+The original Setup maintenance owner was the Panel's ComfyUI maintenance, now retired. Its expectation is recorded in `comfyui-integration.json` in Setup's config folder for the kept, enabled `comfyui` entry. It waits while the application's programs run.
 
 Operations (`comfyui-connector --help`):
 
@@ -68,6 +81,82 @@ Operations (`comfyui-connector --help`):
   the rest, one at a time. The route submits each as an OA download job with
   the file's SHA-256 and size from Hugging Face's paths-info, so the download
   archive serves a file it holds.
+  The adapter's App Model kinds are `backend` (the `startup` context),
+  `workflow` and `job` (the `workflows` context), `graph` and `node` (the
+  `graph` context) and `model_folders` (the `model_folders` context). Each
+  `model_folders` entity names one folder this ComfyUI reads model files from
+  by path, as `{"path": "<absolute folder>"}`: its models tree and every
+  folder ComfyUI's own `folder_paths` registers, `extra_model_paths.yaml`
+  folders included. The adapter reads them from the node pack's
+  `/openabstractions/model_folders` route each time ComfyUI starts serving.
+  Before ComfyUI starts and after it ends there are none. In every other
+  phase, and when that read fails, the context reads unavailable. The
+  runtime reads the kind through `app_read` before it removes one of its own
+  model files, and counts a file in any of these folders, or any file while
+  the context reads unavailable, as read (architect ruling 2026-11-24 item
+  49.4).
+- `install-finish [--host FOLDER]` is the ComfyUI installer's last step, run
+  as the person who installs (architect ruling 2026-11-28
+  adopters-declared-only 1.3). It connects the ComfyUI the person chose, else
+  the one around this connector, else the only one found. A connector in the
+  chosen host can register there. A connector in the fixed extension package
+  folder can place missing pack files, then ask the chosen host's connector
+  to register. Once registration succeeds, Finish records the integration in
+  `%LOCALAPPDATA%\OpenAbstractions\ComfyUI\integration\installed.json`,
+  writes the Start menu shortcut `ComfyUI.lnk` (or `ComfyUI
+  (OpenAbstractions).lnk` when another program holds that name) to the
+  Panel's `-open-app comfyui` and prints one JSON line. The previous
+  OpenAbstractions build remains available in Setup for explicit removal.
+- The installer's first-run question is OpenAbstractions' own setup question
+  for pictures (architect ruling 2026-11-28 adopters-declared-only 1.7).
+  `install-finish` records the request in
+  `%LOCALAPPDATA%\OpenAbstractions\ComfyUI\setup-request.json`. Once the
+  person keeps the connector, `owned-host` sends it as applications@3
+  `RequestSetup("image")`, which the manifest's image `ModelNeed` admits.
+  The runtime's answer settles the request; `forbidden` and `unavailable`
+  keep it for the host's next start.
+- The integration maintenance. The adapter publishes context `integration`
+  (entities of kind `integration`: `installed`, `connected`, `update` and
+  `restart`, each `{"value", "on"}`) and context `hosts` (one entity of kind
+  `host` per ComfyUI copy found, `{"kind", "folder", "connected",
+  "marked"}`), and serves `host.connect`, `host.use` (both with the entity id
+  as `host`), `host.add` (`folder`) and `integration.undo`. It forwards each
+  call over the control channel's `M` frame with the call's `by_person`, and
+  the connector decides it (`integration_windows.go`) with the person's own
+  file access. A change (connect, use, add, undo) is answered `accepted`
+  with a ticket at once and runs beside the control channel; the adapter
+  reads its result with short `result` requests, and a second change while
+  one runs reads `conflict`, `app:busy`. Discovery reads the usual portable
+  folders, the folders the person added (`integration\hosts.json`), ComfyUI
+  Desktop's config and Comfy Desktop's `installations.json`, settings and
+  installs folder, for at most ten seconds, and opens no folder off a local
+  fixed drive: UNC, `\\?\` and `\\.\` paths and mapped network drives are
+  passed over. Discovery excludes copies in OpenAbstractions' fixed
+  placement roots. The wire's `marked` field remains for existing clients.
+  `host.connect` runs only on the person's call. It checks every pack member
+  before copying and adds missing files exclusively under held folders on a
+  fixed drive. Existing matching files stay in place. A differing or
+  unreadable member stops placement before any file is created. After
+  successful placement, the copy's connector registers itself. `host.add`
+  takes a folder only on the person's call. `host.use` asks a connected
+  copy's connector to register itself. The helper runs a connector only
+  through a handle that refuses writers, renames and deletion, kept until
+  the process has started, and only when the held bytes are this image or
+  carry this image's Authenticode signer; an unsigned development build
+  trusts only its own digest, and so does every record in the account's
+  folders (`installed.json`, `previous.exe`). The runtime keeps one
+  `comfyui` entry and refuses another program's self-registration while one
+  exists, so `host.use` of another copy reads `conflict`,
+  `app:registered_elsewhere` until the person removes ComfyUI in Apps. At
+  each start the helper keeps the connector it runs as
+  `integration\<host>\current.exe`; when an update replaced it, the earlier
+  one becomes `previous.exe` and one log record says so. `integration.undo`
+  refuses while the ownership of a side file cannot be established. The
+  image's `OA_PANEL_MANIFEST`
+  resource (`panel-manifest.json`, compiled with `connector.rc` into
+  `rsrc_windows_amd64.syso`) declares a `status` section on `integration`
+  and a `commands` section on `hosts` with the three inputs, both marked
+  `setup`.
 - `native-relay` makes the node pack's OpenAbstractions calls with the
   runtime's `abstraction_ipc.dll`, so they come from the registered program.
   It also holds this ComfyUI's card leases (`card.go`): one lease of card:0
@@ -229,9 +318,13 @@ Where the code does it:
   Desktop from `<installPath>`. The bridge
   takes the ComfyUI folder as the one holding its `custom_nodes`.
 - The bridge (`node/oa_appmodel_bridge.py`, `WindowsProcesses`, stdlib
-  `ctypes`) sends the wake every 2 s while the arm is live and unspent.
+  `ctypes`) sends the wake once when the arm arrives (ruling 49.9 replaced
+  the 2 s repeat).
 - The page (`node/web/oa_appmodel.js`) answers the wake only while it has no
-  live session and shows no Close control in Desktop's window.
+  live session and shows no Close control in Desktop's window. A window that
+  loads with no browser credential asks for its bootstrap once as its
+  extension sets up, so a window still loading when the arm arrived joins
+  while the arm is live.
 - Step 4's PID-reuse guard refuses a Desktop main created after its owner
   child or after the Python process.
 
@@ -327,8 +420,13 @@ The ruling, as given:
 - `desktop_start_windows.go` uses the shared `supervision.StartRetained`.
   Windows assigns the server to its own job during creation and refuses the
   start if the parent job denies breakaway. The server can outlive the
-  connector. Output goes to
-  `%LOCALAPPDATA%\OpenAbstractions\ComfyUI\server.log`.
+  connector. Its standard output and error go to OA logging as records of
+  the comfyui application, one per line, with `output.stream`,
+  `output.program` and `output.launch` (`output_relay_windows.go`). The
+  connector starts itself as `output-relay` beside the server, outside its
+  job; the relay holds the pipes, writes the records and outlives the
+  connector until the server's output ends. Read them with
+  `openabstractions logs --app comfyui`. No log file is written.
   The environment is the connector's with Desktop's variables; the session
   path is left out.
 - `desktop_owned_windows.go` waits for it: phases L launching, K loading
@@ -345,10 +443,16 @@ The ruling, as given:
   connector's PID and creation time (`applications.owned.start`,
   `serve/application_owned_start_record.go`); the connector learns nothing
   of it. The Apps page joins the two, the launcher's parent being that
-  connector, and shows the line and Stop (`monitor/app_started.go`). Stop and
-  a Desktop takeover write `comfyui.stop`; the node pack ends ComfyUI once
-  its queue is empty (`node/oa_listening.py`), and after five minutes the
-  Panel or the connector stops each recorded process by PID.
+  connector, and shows the line and Stop (`monitor/app_started.go`). Stop
+  reaches the node as the person's stop (see Agent Stop). When Comfy Desktop
+  takes the install over, the connector sends the node
+  `{"type":"takeover","id"}` over the verified node channel. Any connector
+  that verified the served process against the start record sends it, and
+  the node accepts it only in a server OA started. The node pack ends
+  ComfyUI once its queue is empty (`node/oa_listening.py` `AgentStop`).
+  After five minutes the Panel or the connector stops each recorded process
+  by PID. The start record is the only file the connector writes in the
+  started folder.
 - A later connector attaches to a server OA started when the record names
   the listening process. A connector that ends leaves the server running.
 - The adapter answers a starting open with `starting:<phase>: <sentence>`

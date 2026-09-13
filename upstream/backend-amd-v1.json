@@ -24,7 +24,8 @@
     "absent": ["torchaudio"]
   },
   "python_version": "3.12.10",
-  "pbs_release": "20250409",
+  "python_origin": "python.org",
+  "legacy_pbs_release": "20250409",
   "uv_version": "0.13.4",
   "bootstrap_pip_version": "26.2.2",
   "archive_tool": {
@@ -59,8 +60,8 @@
     "reserve_bytes": 21474836480
   },
   "pending": [
-    "re-acquire the cp312 closure without torch, torchvision, torchaudio and ROCm wheels: PBS 20250409 CPython 3.12.10, cp312 wheels, uv, sources and the bootstrap pip RECORD pin",
-    "full Python/uv/source hashes",
+    "qualify the selected PSF CPython 3.12.10 base, unchanged cp312 wheels, uv and launcher-free bootstrap pip record in the composed package",
+    "verify the three copied interpreter images and their original signatures in the standard-user Smart App Control run",
     "all AMD and transitive wheel hashes, RECORD, corresponding source/licence/provenance",
     "new PyTorch/ROCm security review and owner execution scope",
     "actual output within admitted expanded/disk budgets and bounded per-part asset limits",

@@ -6,6 +6,7 @@
   "generated": ["application-manifest.json", "application-manifest.json.tmp"],
   "generated_folders": ["helper"],
   "programs": ["comfyui-connector.exe"],
+  "install_finish": "comfyui-connector.exe",
   "package@1": {
     "id": "comfyui",
     "title": "ComfyUI",
@@ -36,14 +37,16 @@
       "source": "https://github.com/comfyanonymous/ComfyUI",
       "finish": "Open Comfy Desktop to finish its setup",
       "retained_title": "ComfyUI (previous version)",
-      "retained_removal_title": "previous version"
+      "retained_removal_title": "previous version",
+      "integration": "OpenAbstractions for ComfyUI",
+      "integration_download": "https://github.com/openabstractions/adopter-comfyui/releases/latest"
     },
     "copy": {
       "host_missing": "ComfyUI isn't on this computer.",
       "folder_invalid": "This folder has no ComfyUI in it. Choose the ComfyUI_windows_portable folder.",
       "folder_gone": "ComfyUI's folder is gone. Open the Catalog again.",
       "retained_not_installed": "The previous version is already removed.",
-      "package_unavailable": "Update OpenAbstractions to connect ComfyUI.",
+      "package_unavailable": "Install OpenAbstractions for ComfyUI to connect ComfyUI.",
       "start_from_menu": "Start ComfyUI from the Start menu."
     },
     "pins": {
@@ -66,7 +69,6 @@
       "categories": ["diffusion_models", "text_encoders", "vae"]
     }
   },
-  "python_setup": {"venv": ".venv", "script": "oa_connect.py"},
   "include": [
     {"from": "abstraction-cas/python", "to": "oa_atomic"},
     {"from": "adopter-comfyui", "to": "oa_nodes"},

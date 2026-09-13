@@ -6,7 +6,7 @@
   "offers": {"version":"appmodel@1","commands":[{"name":"workflow.list","class":"read"},{"name":"workflow.inputs","class":"read"},{"name":"workflow.run","class":"commit"},{"name":"workflow.download_models","class":"commit"},{"name":"graph.read","class":"read"},{"name":"graph.choices","class":"read"},{"name":"graph.edit","class":"edit"},{"name":"graph.run","class":"commit"},{"name":"job.status","class":"read"}]},
   "host": {"arguments":["owned-host"],"readiness_deadline_ms":30000},
   "script_host": true,
-  "requests": [],
+  "requests": [{"action":"abstraction.facade/command.edit","resource":{"command":"graph.edit"},"purpose":"Change the open canvas when you allow it. Applied changes appear in Activity."}],
   "network": {"hosts":[]},
   "needs": {"files":[],"models":[{"modality":"image","required_features":[],"minimum_context":0,"placement":"any","reserve":0}]},
   "choosers": {"entries":[{"name":"oa-image-default","modality":"image"}]},

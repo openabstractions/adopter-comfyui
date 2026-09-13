@@ -145,6 +145,46 @@ def _discover_models(*, machine_factory=None, cache=True, budget=OFFER_BUDGET_SE
     return names, diagnosis
 
 
+# OA5638 admits this authored shape alone. These frame facts are the LTX25
+# preset in ModelHost's videopin.go. The current provider aligns its frame
+# count in videoops; the catalogue owns its estimate and all file evidence.
+_AUTHORED_RECIPE = "ltx-2.5"
+_AUTHORED_SHAPE = (1280, 704)
+_AUTHORED_SIZE = "x".join(map(str, _AUTHORED_SHAPE))
+_AUTHORED_FPS = 24
+_AUTHORED_FRAME_STEP = 8
+_AUTHORED_MAX_FRAMES = 121
+# The sdcpp.MaxPromptBytes limit for the pinned LTX engine, in UTF-8 bytes.
+_AUTHORED_MAX_PROMPT_BYTES = 2048
+
+
+def _authored_frames(duration_ms):
+    raw = max(5, (duration_ms * _AUTHORED_FPS + 999) // 1000)
+    step = _AUTHORED_FRAME_STEP
+    frames = ((raw - 1 + step - 1) // step) * step + 1
+    return frames if frames <= _AUTHORED_MAX_FRAMES else 0
+
+
+def _authored_model(factory, duration_ms):
+    frames = _authored_frames(duration_ms)
+    try:
+        from abstraction.facade import Scope
+        from abstraction.model.api import CatalogUse, FitOutcome
+
+        catalogue = factory(time.monotonic() + OFFER_BUDGET_SECONDS).resolve_model_catalog(scope=Scope.LOCAL)
+        fit = catalogue.fit_recipes(CatalogUse.VIDEO, *_AUTHORED_SHAPE, frames)
+        pick = fit.pick
+        if frames and fit.outcome == FitOutcome.FITTED and type(pick) is int and 0 <= pick < len(fit.recipes):
+            name = fit.recipes[pick].recipe
+            if name == _AUTHORED_RECIPE:
+                return name
+    except Exception:
+        # Older runtimes and unavailable bindings both keep Router discovery.
+        pass
+    LOG.info("[openabstractions] authored video recipe unavailable; using Router order")
+    return AUTO
+
+
 def _check(model, prompt, size, duration_ms, first_frame_png):
     if not isinstance(model, str) or not model or len(model.encode("utf-8")) > 256:
         raise ValueError("OA video generation requires a model name or auto")
@@ -171,7 +211,7 @@ class _Jobs:
         if self._binding is None or now > self._until - 10:
             from abstraction.facade import Scope
             self._until = now + BINDING_SECONDS
-            self._binding = self._factory(self._until).resolve_jobs(
+            self._binding = self._factory(self._until).resolve_job_acceptance(
                 guarantees=(RECOVERABLE_UPSTREAM,), scope=Scope.LOCAL)
         return self._binding
 
@@ -278,7 +318,7 @@ def _cancel(factory, identity, operation, sleep):
         if attempt:
             sleep(CANCEL_PAUSE_SECONDS)
         try:
-            jobs = factory(time.monotonic() + CANCEL_DEADLINE_SECONDS).resolve_jobs(
+            jobs = factory(time.monotonic() + CANCEL_DEADLINE_SECONDS).resolve_job_acceptance(
                 guarantees=(RECOVERABLE_UPSTREAM,), scope=Scope.LOCAL)
             outcome = jobs.cancel_work(identity).outcome
         except Exception as error:
@@ -292,7 +332,7 @@ def _cancel(factory, identity, operation, sleep):
 
 
 def generate(model, prompt, size, duration_ms, *, first_frame_png=None, progress=None, interrupted=None,
-             machine_factory=None, sleep=time.sleep):
+             machine_factory=None, sleep=time.sleep, _authored_recipe=False):
     """Return (bytes, media type, route) of one clip generated through an OA video job.
 
     progress(done, total, waiting) receives each changed snapshot; interrupted()
@@ -301,6 +341,9 @@ def generate(model, prompt, size, duration_ms, *, first_frame_png=None, progress
     """
     _check(model, prompt, size, duration_ms, first_frame_png)
     factory = _factory(machine_factory)
+    if (model == AUTO and _authored_recipe and size == _AUTHORED_SIZE and first_frame_png is None
+            and len(prompt.encode("utf-8")) <= _AUTHORED_MAX_PROMPT_BYTES):
+        model = _authored_model(factory, duration_ms)
     if model == AUTO:
         offered, diagnosis = _discover_models(machine_factory=factory, cache=False, budget=5.0)
         if not offered:
@@ -452,6 +495,7 @@ class OAVideoGenerate:
     RETURN_NAMES = ("video", "OA route")
     FUNCTION = "generate"
     CATEGORY = "OpenAbstractions"
+    _authored_recipe = False
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -469,6 +513,19 @@ class OAVideoGenerate:
             raise ValueError("OA video duration must be 1 to %d seconds" % MAX_SECONDS)
         frame = _frame_png(first_frame)
         data, _media_type, route = generate(model, prompt, size, duration * 1000, first_frame_png=frame,
-                                            progress=_ComfyProgress(unique_id), interrupted=_comfy_interrupted)
+                                            progress=_ComfyProgress(unique_id), interrupted=_comfy_interrupted,
+                                            _authored_recipe=self._authored_recipe)
         from comfy_api.latest import InputImpl
         return InputImpl.VideoFromFile(io.BytesIO(data)), json.dumps(route, sort_keys=True)
+
+
+class OAVideoLTX25Generate(OAVideoGenerate):
+    """The authored LTX-2.5 workflow's text-to-video choice."""
+
+    _authored_recipe = True
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        inputs = super().INPUT_TYPES()
+        inputs["required"]["model"][1]["tooltip"] = "auto checks which recipe fits this template"
+        return inputs

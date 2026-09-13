@@ -241,7 +241,7 @@ def import_node_with_passing_preflight(machine_factory=None, restore_factory=Non
     if os.path.isdir(path) and path not in sys.path:
         sys.path.insert(0, path)
     if machine_factory is None:
-        machine_factory = lambda **waiting: SimpleNamespace(resolve_jobs=lambda **kw: SimpleNamespace())
+        machine_factory = lambda **waiting: SimpleNamespace(resolve_job_acceptance=lambda **kw: SimpleNamespace())
     if restore_factory is None:
         restore_factory = lambda endpoint, owner, **waiting: None
     spec = importlib.util.find_spec("abstraction_downloads")
@@ -255,10 +255,23 @@ def import_node_with_passing_preflight(machine_factory=None, restore_factory=Non
     return module
 
 
+def install_server_stub():
+    """Stand in for ComfyUI's `server` module, whose PromptServer the node
+    registers routes on. Returns the route table."""
+    from aiohttp import web
+    routes = web.RouteTableDef()
+    server = types.ModuleType("server")
+    server.PromptServer = SimpleNamespace(instance=SimpleNamespace(routes=routes))
+    sys.modules["server"] = server
+    return routes
+
+
 def load_node(layout, legacy_ui=False):
     """Start Manager as core does, import the node, return
     (node, downloader, server, core)."""
     import importlib
+    if "server" not in sys.modules:
+        install_server_stub()
     start_manager(layout, legacy_ui)
     node = import_node_with_passing_preflight()
     if layout == "v4":
@@ -391,11 +404,7 @@ class ManagerCase(unittest.TestCase):
                 del sys.modules[name]
         sys.meta_path.insert(0, FixtureHostFinder())
 
-        from aiohttp import web
-        self.routes = web.RouteTableDef()
-        server = types.ModuleType("server")
-        server.PromptServer = SimpleNamespace(instance=SimpleNamespace(routes=self.routes))
-        sys.modules["server"] = server
+        self.routes = install_server_stub()
 
         self.models = os.path.join(self.root, "models", "checkpoints")
         os.makedirs(self.models)
@@ -664,7 +673,7 @@ class PreflightTest(ManagerCase):
         self.service = importlib.import_module("abstraction_downloads.service")
 
     def test_ready_when_the_sdk_native_library_runtime_and_acceptance_all_resolve(self):
-        self.service.configure(lambda **waiting: SimpleNamespace(resolve_jobs=lambda **kw: SimpleNamespace()),
+        self.service.configure(lambda **waiting: SimpleNamespace(resolve_job_acceptance=lambda **kw: SimpleNamespace()),
                                lambda endpoint, owner, **waiting: None)
         result = self.service.preflight()
         self.assertEqual((result.ready, result.code), (True, self.service.PREFLIGHT_READY))
@@ -678,10 +687,10 @@ class PreflightTest(ManagerCase):
         from abstraction.facade import Scope
         seen = {}
 
-        def resolve_jobs(**kw):
+        def resolve_job_acceptance(**kw):
             seen.update(kw)
             return SimpleNamespace()
-        self.service.configure(lambda **waiting: SimpleNamespace(resolve_jobs=resolve_jobs),
+        self.service.configure(lambda **waiting: SimpleNamespace(resolve_job_acceptance=resolve_job_acceptance),
                                lambda endpoint, owner, **waiting: None)
         self.service._resolve(0.0, ())
         self.assertEqual(seen.get("scope"), Scope.LOCAL)
@@ -698,9 +707,9 @@ class PreflightTest(ManagerCase):
     def test_runtime_unavailable_when_resolution_reports_no_runtime(self):
         class Refused(Exception):
             status = "runtime_unavailable"
-        def resolve_jobs(**kw):
+        def resolve_job_acceptance(**kw):
             raise Refused("service resolution: runtime_unavailable")
-        self.service.configure(lambda **waiting: SimpleNamespace(resolve_jobs=resolve_jobs),
+        self.service.configure(lambda **waiting: SimpleNamespace(resolve_job_acceptance=resolve_job_acceptance),
                                lambda endpoint, owner, **waiting: None)
         result = self.service.preflight()
         self.assertEqual((result.ready, result.code), (False, self.service.PREFLIGHT_RUNTIME_UNAVAILABLE))
@@ -709,9 +718,9 @@ class PreflightTest(ManagerCase):
     def test_acceptance_unavailable_when_resolution_refuses_for_another_reason(self):
         class Refused(Exception):
             status = "unmet_requirements"
-        def resolve_jobs(**kw):
+        def resolve_job_acceptance(**kw):
             raise Refused("service resolution: unmet_requirements")
-        self.service.configure(lambda **waiting: SimpleNamespace(resolve_jobs=resolve_jobs),
+        self.service.configure(lambda **waiting: SimpleNamespace(resolve_job_acceptance=resolve_job_acceptance),
                                lambda endpoint, owner, **waiting: None)
         result = self.service.preflight()
         self.assertEqual((result.ready, result.code), (False, self.service.PREFLIGHT_ACCEPTANCE_UNAVAILABLE))
@@ -758,7 +767,7 @@ class ActivationTest(ManagerCase):
         return pkg, server, service, "\n".join(logs.output)
 
     def test_a_passing_preflight_installs_service_mode(self):
-        ready = lambda **waiting: SimpleNamespace(resolve_jobs=lambda **kw: SimpleNamespace())
+        ready = lambda **waiting: SimpleNamespace(resolve_job_acceptance=lambda **kw: SimpleNamespace())
         node, server, service, log = self.import_with(ready)
 
         status = node.install_status()
@@ -899,7 +908,7 @@ class SnapshotTests:
         failing = [e["url"] for e in listing["files"] if e["path"] in failing_paths]
         fake = _FakeJobs(bodies, failing)
         from abstraction_downloads import service
-        service.configure(lambda **waiting: SimpleNamespace(resolve_jobs=lambda **kwargs: fake),
+        service.configure(lambda **waiting: SimpleNamespace(resolve_job_acceptance=lambda **kwargs: fake),
                           lambda endpoint, owner, **waiting: fake)
         self.addCleanup(service.configure)
         self.listed = []
@@ -1143,12 +1152,12 @@ class StorageReuseTest(ManagerCase):
     def configure(self, jobs, resolver=None, reader=None, model_error=None, storage_error=None):
         self.scopes = {}
 
-        def resolve_jobs(**kwargs):
-            self.scopes["resolve_jobs"] = kwargs.get("scope")
+        def resolve_job_acceptance(**kwargs):
+            self.scopes["resolve_job_acceptance"] = kwargs.get("scope")
             return jobs
 
-        def resolve_model(**kwargs):
-            self.scopes["resolve_model"] = kwargs.get("scope")
+        def resolve_model_resolver(**kwargs):
+            self.scopes["resolve_model_resolver"] = kwargs.get("scope")
             if model_error is not None:
                 raise model_error
             return resolver
@@ -1158,7 +1167,7 @@ class StorageReuseTest(ManagerCase):
             if storage_error is not None:
                 raise storage_error
             return reader
-        machine = SimpleNamespace(resolve_jobs=resolve_jobs, resolve_model=resolve_model,
+        machine = SimpleNamespace(resolve_job_acceptance=resolve_job_acceptance, resolve_model_resolver=resolve_model_resolver,
                                   resolve_storage=resolve_storage)
         from abstraction_downloads import service
         service.configure(lambda **waiting: machine, lambda endpoint, owner, **waiting: jobs)
@@ -1203,7 +1212,7 @@ class StorageReuseTest(ManagerCase):
         from abstraction.facade import Scope
         resolver, reader = self.known(), _FakeReader({self.digest: self.BODY})
         self.install(resolver=resolver, reader=reader)
-        self.assertEqual(self.scopes["resolve_model"], Scope.LOCAL)
+        self.assertEqual(self.scopes["resolve_model_resolver"], Scope.LOCAL)
         self.assertEqual(self.scopes["resolve_storage"], Scope.LOCAL)
         for name, value in self.scopes.items():
             self.assertIsInstance(value, Scope, "%s received %r, not a Scope member" % (name, value))
@@ -1266,7 +1275,7 @@ class StorageReuseTest(ManagerCase):
             if not offered[0]:
                 raise RuntimeError("service resolution: not_ready")
             return reader
-        machine = SimpleNamespace(resolve_jobs=lambda **kwargs: jobs, resolve_model=lambda **kwargs: resolver,
+        machine = SimpleNamespace(resolve_job_acceptance=lambda **kwargs: jobs, resolve_model_resolver=lambda **kwargs: resolver,
                                   resolve_storage=resolve_storage)
         from abstraction_downloads import service
         service.configure(lambda **waiting: machine, lambda endpoint, owner, **waiting: jobs)
@@ -1312,10 +1321,10 @@ class StorageReuseTest(ManagerCase):
         jobs = _FakeJobs({url: self.BODY for url in urls})
         reader, attempts = _FakeReader({self.digest: self.BODY}), []
 
-        def resolve_model(**kwargs):
+        def resolve_model_resolver(**kwargs):
             attempts.append(1)
             raise RuntimeError("service resolution: not_ready")
-        machine = SimpleNamespace(resolve_jobs=lambda **kwargs: jobs, resolve_model=resolve_model,
+        machine = SimpleNamespace(resolve_job_acceptance=lambda **kwargs: jobs, resolve_model_resolver=resolve_model_resolver,
                                   resolve_storage=lambda **kwargs: reader)
         from abstraction_downloads import service
         service.configure(lambda **waiting: machine, lambda endpoint, owner, **waiting: jobs)
@@ -1436,8 +1445,8 @@ class JobsViewTest(ManagerCase):
 
     def configure(self, jobs, resolver=None, reader=None):
         from abstraction_downloads import service
-        machine = SimpleNamespace(resolve_jobs=lambda **kwargs: jobs,
-                                  resolve_model=lambda **kwargs: resolver,
+        machine = SimpleNamespace(resolve_job_acceptance=lambda **kwargs: jobs,
+                                  resolve_model_resolver=lambda **kwargs: resolver,
                                   resolve_storage=lambda **kwargs: reader)
         service.configure(lambda **waiting: machine, lambda endpoint, owner, **waiting: jobs)
 
@@ -1751,7 +1760,7 @@ class _FakeMachine:
     def __init__(self, sink=None, error=None):
         self.sink, self.error, self.scope = sink, error, None
 
-    def resolve_log(self, *, guarantees=(), scope="any"):
+    def resolve_logging_sink(self, *, guarantees=(), scope="any"):
         if self.error is not None:
             raise self.error
         self.scope = scope
@@ -1975,12 +1984,12 @@ class LoggingAdoptionTest(unittest.TestCase):
         sink = _FakeSink()
         machine = _FakeMachine(sink)
         resolutions = []
-        original = machine.resolve_log
+        original = machine.resolve_logging_sink
 
         def counted(**options):
             resolutions.append(options)
             return original(**options)
-        machine.resolve_log = counted
+        machine.resolve_logging_sink = counted
         self.install("service", machine)
         handler = self.handler()
         # The recovery report is INFO; the adapter's own lines come from the delivery
@@ -2141,6 +2150,53 @@ class _FakeLeases:
     def release(self, lease):
         self.releases.append(lease)
         return _lease_change_result(True)
+
+
+# The pending-acquire fixture's waits are in-process thread handoffs that finish in
+# milliseconds; this bound only reports a hung fixture, with a margin of over 100x
+# for a host shared by parallel agents.
+PENDING_HANDOFF_SECONDS = 5.0
+
+
+class _PendingLeases(_FakeLeases):
+    """leases@1 with AcquireRequest and ObservePending: the acquire waits for
+    a fixture holder's yield, and the word follows the service's revisions."""
+
+    def __init__(self):
+        super().__init__()
+        self.changed = threading.Condition()
+        self.requests, self.word, self.revision, self.ended = {}, "", 0, False
+        self.yielded = threading.Event()
+
+    def _set(self, word=None, ended=False):
+        with self.changed:
+            if word is not None:
+                self.word = word
+            self.ended = self.ended or ended
+            self.revision += 1
+            self.changed.notify_all()
+
+    def acquire_request(self, request, resource, amount, wait_ms):
+        with self.changed:
+            self.requests[request] = True
+            self.revision = 1
+            self.changed.notify_all()
+        self._set("card:held_by:another-app")
+        try:
+            if not self.yielded.wait(PENDING_HANDOFF_SECONDS):
+                raise AssertionError("the fixture holder never yielded")
+            return self.acquire(resource, amount, wait_ms)
+        finally:
+            self._set("", ended=True)
+
+    def observe_pending(self, request, revision, wait_ms):
+        from abstraction.resource import PendingAcquire, PendingOutcome
+        with self.changed:
+            self.changed.wait_for(lambda: request in self.requests and (self.ended or self.revision != revision),
+                                  wait_ms / 1000.0)
+            if request not in self.requests or self.ended:
+                return PendingAcquire(outcome=PendingOutcome.NONE, revision=self.revision)
+            return PendingAcquire(outcome=PendingOutcome.WAITING, word=self.word, revision=self.revision)
 
 
 class CardLeaseTest(unittest.TestCase):
@@ -2387,6 +2443,34 @@ class CardLeaseTest(unittest.TestCase):
         self.assertIn("Waiting for card:0", messages[0][0])
         self.assertIn("capacity granted", messages[1][0])
 
+    def test_a_waiting_load_prints_the_holder_word_until_the_grant(self):
+        # A fixture holder delays its yield: the node prints the word's
+        # sentence from its own pending acquire and stops at the grant
+        # (abstraction-resource RES-L8, P-J3a).
+        leases = _PendingLeases()
+        self.install(leases=leases)
+        messages, printed = [], threading.Event()
+        sentence = self.card.waiting_sentence(self.card.WAITING_ANOTHER_APP)
+
+        def progress(text, node_id=None):
+            messages.append(text)
+            if text == sentence:
+                printed.set()
+
+        self.card._progress = progress
+        errors = []
+        worker = threading.Thread(target=lambda: self._capture_load_error(self.weights(), errors))
+        worker.start()
+        self.assertTrue(printed.wait(PENDING_HANDOFF_SECONDS), "the waiting word was not printed while the holder kept the card")
+        leases.yielded.set()
+        worker.join(PENDING_HANDOFF_SECONDS)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(messages.count(sentence), 1)
+        self.assertIn("capacity granted", messages[-1])
+        self.assertEqual(len(leases.requests), 1)
+        self.assertTrue(next(iter(leases.requests)).startswith("comfyui-"))
+
     def test_interrupt_cancels_only_pending_growth_and_keeps_old_protection(self):
         self.install()
         self.management.throw_exception_if_processing_interrupted = self._raise_comfy_interrupt
@@ -2511,7 +2595,10 @@ class CardLeaseTest(unittest.TestCase):
             self.utils.load_torch_file(self.weights())
         self.assertEqual(caught.exception.outcome, "not_permitted")
         self.assertIn("no holder was asked", str(caught.exception))
-        self.assertIn("abstraction.resource/hold", str(caught.exception))
+        # Loaded standalone, with no configured relay program, the guidance
+        # names no command (openabstractions-flat/adopter-comfyui/SERVICE.md).
+        self.assertIn("the OA caller program is unavailable; no card permission command can be suggested",
+                      str(caught.exception))
         self.assertIn("card:0", str(caught.exception))
         self.assertEqual(self.loaded, [])
 

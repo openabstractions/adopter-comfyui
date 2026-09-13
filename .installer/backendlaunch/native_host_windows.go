@@ -39,6 +39,7 @@ import (
 	"github.com/openabstractions/abstraction-identity/fileid"
 	"github.com/openabstractions/abstraction-identity/go/privatedir"
 	"github.com/openabstractions/abstraction-identity/listen"
+	logwire "github.com/openabstractions/abstraction-logging/go/abstraction/logging"
 	"github.com/openabstractions/abstraction-provider-kit/go/enginelaunch"
 	"github.com/openabstractions/abstraction-storage/go/layout"
 	"golang.org/x/sys/windows"
@@ -1341,7 +1342,7 @@ func announceNative(ctx context.Context) (*nativePresence, error) {
 }
 
 func beginNativePresence(ctx context.Context, p *nativePresence) (*nativePresence, error) {
-	key, err := applications.NewRequestKey()
+	key, err := applications.NewIdempotencyKey()
 	if err != nil {
 		return nil, err
 	}
@@ -1392,7 +1393,7 @@ func (p *nativePresence) keep(ctx context.Context, every time.Duration, lapse fu
 // renew reports whether the lease is current and, when it is not, whether the
 // runtime answered with a refusal rather than failing to answer.
 func (p *nativePresence) renew(ctx context.Context) (current, refused bool) {
-	key, err := applications.NewRequestKey()
+	key, err := applications.NewIdempotencyKey()
 	if err != nil {
 		return false, false
 	}
@@ -2043,6 +2044,18 @@ var errNativeBackendExitedEarly = errors.New("the backend exited before ComfyUI 
 func (p nativeHostPaths) start(ctx context.Context, started, browserFailed func(), graph *nativeGraphBridge, events *nativeEvents) (result error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	var job windows.Handle
+	var reportDone chan struct{}
+	defer func() {
+		cancel()
+		if reportDone != nil {
+			<-reportDone
+		}
+		if job != 0 {
+			//unchecked: release of the launcher-owned query-only job handle
+			windows.CloseHandle(job)
+		}
+	}()
 	o := options{operation: "run-backend", values: withSetupModelPaths(ctx, p.values), manifestBytes: p.selected.Bytes, port: 8188, optionalModelPaths: true}
 	// The same process verifier performs the mandatory complete first hash.
 	// Cancellation also interrupts hashing; after Start it stops and joins the
@@ -2076,6 +2089,7 @@ func (p nativeHostPaths) start(ctx context.Context, started, browserFailed func(
 			return err
 		}
 		settings.Stdout, settings.Stderr = output.write, output.write
+		settings.BeforeRun = func(handle uintptr) error { job = windows.Handle(handle); return nil }
 		reason = "backend:verify_or_launch_failed"
 		return nil
 	}
@@ -2100,6 +2114,17 @@ func (p nativeHostPaths) start(ctx context.Context, started, browserFailed func(
 		listening = true
 		reason = "backend:stopped_after_listening"
 		events.log(nativeLevelInfo, fmt.Sprintf("ComfyUI listens on 127.0.0.1:8188, %d s after the start", int(time.Since(began).Seconds())), nil)
+		reportDone = make(chan struct{})
+		go func() {
+			defer close(reportDone)
+			handle := int64(job)
+			err := reportLocalHost(ctx, facade.Discover(), applications.LocalHostDeclaration{
+				Base: "http://127.0.0.1:8188", Profiles: []string{"image"}, Job: &handle,
+			}, localHostReportInterval)
+			if err != nil && ctx.Err() == nil {
+				events.log(nativeLevelWarn, "ComfyUI could not report its local inference server: "+err.Error(), nil)
+			}
+		}()
 		started()
 		// ComfyUI serves commands whether or not its browser page opens.
 		if err := graph.openBrowser(ctx); err != nil {
@@ -2283,20 +2308,20 @@ type nativeEvents struct {
 
 func newNativeEvents() *nativeEvents {
 	var mu sync.Mutex
-	var sink interface {
-		LogContext(context.Context, int64, string, map[string]string) error
-	}
+	var sink *logwire.SinkClient
 	return &nativeEvents{stderr: os.Stderr, write: func(ctx context.Context, level int64, message string, attrs map[string]string) error {
 		mu.Lock()
 		defer mu.Unlock()
 		if sink == nil {
-			client, err := facade.Discover().ResolveLog(ctx, facade.Requirements{Scope: facade.ScopeLocal})
+			client, err := facade.Discover().ResolveLoggingSink(ctx, facade.Requirements{Scope: facade.ScopeLocal})
 			if err != nil {
 				return err
 			}
 			sink = client
 		}
-		if err := sink.LogContext(ctx, level, message, attrs); err != nil {
+		record := logwire.Record{Schema: 1, Time: logwire.FormatTimestamp(time.Now()), Level: level, Msg: message, Attrs: attrs,
+			Identity: []logwire.Attestation{{By: "self", UID: -1, GID: -1, PID: -1}}}
+		if err := sink.WithContext(ctx).Write(record); err != nil {
 			sink = nil
 			return err
 		}

@@ -68,7 +68,7 @@ async function answer(request, body) {
   dispatching = true;
   let result;
   try { result = model && !graphRetired ? await model.execute(body) : { outcome: "unavailable" }; }
-  catch { result = { outcome: "unknown" }; }
+  catch (error) { result = failed(body, error); }
   finally { dispatching = false; }
   try {
     send({ type: "result", id: request, outcome: result.outcome, projection: result.projection ?? null, answer: result.answer ?? null });
@@ -77,6 +77,18 @@ async function answer(request, body) {
     // Retain the original authenticated page solely for local Close.
     graphRetired = true; model?.retire();
   } else if (model?.status === "projection_exhausted") send({ type: "exhausted" });
+}
+// failed is the result of a request the graph view threw on: the error is
+// logged with its stack. An edit or a run may have changed the canvas before
+// it threw, so its effect is unknown and the graph retires, naming the error
+// (page_error:<name>). A reveal or a choices read changed nothing: it is
+// refused, and the graph stays.
+function failed(body, error) {
+  globalThis.console?.error("OpenAbstractions: a graph request failed", error);
+  const name = /^[A-Za-z]{1,40}$/.test(error?.name ?? "") ? error.name : "Error";
+  if (body?.operation === "edit" || body?.operation === "run")
+    return { outcome: "unknown", answer: { reason: "page_error:" + name } };
+  return { outcome: "refused", answer: { reason: "The ComfyUI page could not answer this request (" + name + ")" } };
 }
 // Only the document reached by the native bootstrap can take this handoff.
 function browserCredential() {
@@ -96,7 +108,7 @@ async function start(credential, desktop = false) {
   // Desktop's window lives on across sessions; each starts afresh.
   stopped = graphRetired = closing = false;
   // The local close control remains available if the graph view refuses.
-  try { model = graphView(app, { queueState, api }); } catch { model = undefined; }
+  try { model = graphView(app, { queueState, api, LiteGraph: globalThis.LiteGraph }); } catch { model = undefined; }
   // The page's own ComfyUI listener, the origin the connector opened it on.
   socket = new WebSocket("ws://" + location.host + "/oa/appmodel/ws",
     ["oa-comfy-graph-v1", credential.credential]);
@@ -133,9 +145,11 @@ async function start(credential, desktop = false) {
   api.addEventListener("graphChanged", publish);
   api.addEventListener("graphCleared", retire);
 }
-// The bridge's oa-appmodel-arm event, sent while a Desktop arm is live. The
+// The bridge's oa-appmodel-arm event, sent once a Desktop arm arrives. The
 // window answers with an empty-body bootstrap; the bridge admits it by its
-// process. Any other page is refused, and nothing changes here.
+// process while the arm is live. Any other page is refused, and nothing
+// changes here. A window that loads with no browser credential asks once as
+// it sets up, so a window still loading when the arm arrived joins too.
 let arming = false;
 async function desktopArm() {
   if (arming || (socket && socket.readyState !== WebSocket.CLOSED) ||
@@ -152,7 +166,9 @@ app.registerExtension({
   name: "openabstractions.native.graph",
   setup() {
     api.addEventListener("oa-appmodel-arm", () => { void desktopArm(); });
-    void Promise.resolve().then(() => start(browserCredential())).catch(() => { model?.retire(); socket?.close(); });
+    const credential = (() => { try { return browserCredential(); } catch { return undefined; } })();
+    void Promise.resolve().then(() => credential ? start(credential) : desktopArm())
+      .catch(() => { model?.retire(); socket?.close(); });
   },
   beforeLoadGraph: retire,
   onGraphLoadError: retire,

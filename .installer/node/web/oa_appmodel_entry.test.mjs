@@ -9,9 +9,10 @@ import { graphView } from "./oa_appmodel_graph.mjs";
 // getters and setters and has no app.ui legacy menu; "bare" exposes no Vue
 // application, so no queue store.
 async function fixture(credential = true, brokenGraph = false, origin = "http://127.0.0.1:8188", shape = "1.55",
-  hash = credential ? "#oa-appmodel=generation00000001" : "") {
+  hash = credential ? "#oa-appmodel=generation00000001" : "", ready = null) {
   const imports = [], listeners = new Map(), sockets = [], posts = [];
-  let bootstrap = null;
+  // ready is the bootstrap answer already there when the page sets up.
+  let bootstrap = ready;
   const callback = function (value) { this.value = Math.round(value); };
   const options = {min:1,max:10000,step:10,step2:1,precision:0};
   let stored_value = 20, setterThrows = false;
@@ -145,12 +146,13 @@ test("the page joins its own ComfyUI listener on any loopback port and nothing e
 });
 test("Desktop window: the arm event's empty bootstrap starts a session with no Close control",async()=>{
   const f=await fixture(false,false,"http://127.0.0.1:8000");
-  assert.equal(f.sockets.length,0);
+  // The page asked once as it set up, before any arm.
+  assert.equal(f.sockets.length,0);assert.equal(f.posts.length,1);
   f.bootstrap({ok:true,json:async()=>({credential:"b".repeat(32),generation:"generation00000002"})});
   f.listeners.get("oa-appmodel-arm")();await settle();
-  assert.equal(f.posts.length,1);
-  assert.equal(f.posts[0].path,"/oa/appmodel/bootstrap");
-  assert.equal(f.posts[0].init.method,"POST");assert.equal(f.posts[0].init.body,undefined);
+  assert.equal(f.posts.length,2);
+  assert.equal(f.posts[1].path,"/oa/appmodel/bootstrap");
+  assert.equal(f.posts[1].init.method,"POST");assert.equal(f.posts[1].init.body,undefined);
   assert.equal(f.sockets.length,1);
   assert.deepEqual([...f.sockets[0].protocols],["oa-comfy-graph-v1","b".repeat(32)]);
   assert.equal(f.stored(),null);
@@ -158,15 +160,24 @@ test("Desktop window: the arm event's empty bootstrap starts a session with no C
   ws.onmessage({data:JSON.stringify({type:"ready",page:"page000000000001",generation:"generation00000002"})});
   assert.equal(ws.sent[0].type,"projection");assert.equal(f.notices.length,0);
   f.listeners.get("oa-appmodel-arm")();await settle();
-  assert.equal(f.posts.length,1,"a live session ignores further arm events");
+  assert.equal(f.posts.length,2,"a live session ignores further arm events");
   ws.close();f.listeners.get("oa-appmodel-arm")();await settle();
-  assert.equal(f.posts.length,2);assert.equal(f.sockets.length,2,"the next arm starts a fresh session");
+  assert.equal(f.posts.length,3);assert.equal(f.sockets.length,2,"the next arm starts a fresh session");
+});
+test("Desktop window: a window still loading when the arm arrived asks once as it sets up",async()=>{
+  const f=await fixture(false,false,"http://127.0.0.1:8000","1.55","",
+    {ok:true,json:async()=>({credential:"c".repeat(32),generation:"generation00000003"})});
+  assert.equal(f.posts.length,1);assert.equal(f.posts[0].init.body,undefined);
+  assert.equal(f.sockets.length,1);
+  assert.deepEqual([...f.sockets[0].protocols],["oa-comfy-graph-v1","c".repeat(32)]);
+  const browser=await fixture(true,false,"http://127.0.0.1:8000");
+  assert.equal(browser.posts.length,0,"a page opened with its credential asks nothing");
 });
 test("a page the bridge refuses after the arm event stays inert",async()=>{
   const f=await fixture(false,false,"http://127.0.0.1:8000");
   f.bootstrap({ok:false,json:async()=>({})});
   f.listeners.get("oa-appmodel-arm")();await settle();
-  assert.equal(f.posts.length,1);assert.equal(f.sockets.length,0);assert.equal(f.stored(),null);
+  assert.equal(f.posts.length,2);assert.equal(f.sockets.length,0);assert.equal(f.stored(),null);
   const other=await fixture(false,false,"http://localhost:8000");
   other.listeners.get("oa-appmodel-arm")();await settle();
   assert.equal(other.posts.length,0);
@@ -231,6 +242,20 @@ test("uncertain edit retires graph while original page heartbeat and confirmed C
   f.notices[0].children[0].onclick({isTrusted:true});assert.equal(ws.sent.at(-1).type,"shutdown");
 });
 
+test("a read the view throws on is refused, logged and keeps the graph",async()=>{
+  const f=await fixture(),ws=f.sockets[0];
+  ws.onmessage({data:JSON.stringify({type:"ready",page:"page000000000001",generation:"generation00000001"})});
+  const state=ws.sent[0].projection;
+  f.app.canvas.centerOnNode=()=>{throw new TypeError("fixture defect");};
+  ws.onmessage({data:JSON.stringify({type:"request",id:"request0000000001",request:{operation:"reveal",epoch:state.epoch,sequence:0,arguments:{node:"7"}}})});
+  await settle();
+  assert.equal(ws.sent.at(-1).outcome,"refused");
+  assert.match(ws.sent.at(-1).answer.reason,/TypeError/);
+  // The graph stays: the next edit applies.
+  ws.onmessage({data:JSON.stringify({type:"request",id:"request0000000002",request:edit(state,24)})});
+  await settle();
+  assert.equal(ws.sent.at(-1).outcome,"applied");assert.equal(f.widget.value,24);
+});
 test("absolute graph retirement notice preserves only original page Close and heartbeat",async()=>{
   const f=await fixture(),ws=f.sockets[0];
   ws.onmessage({data:JSON.stringify({type:"ready",page:"page000000000001",generation:"generation00000001"})});

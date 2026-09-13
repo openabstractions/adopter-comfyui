@@ -209,19 +209,120 @@ function writeWidget(node, widget, value) {
   node.onWidgetChanged?.(widget.name, value, previous, widget);
 }
 
-// One operation checked against the live node and widget: the change to
-// make, or the reason it is refused.
-function check(graph, op, index) {
+const NODE_ID = /^(0|[1-9][0-9]{0,15})$/;
+
+function nodeOn(graph, id) {
+  const node = typeof id === "string" && NODE_ID.test(id) ? graph.getNodeById(Number(id)) : null;
+  return node && node.graph === graph ? node : null;
+}
+
+function linkById(graph, id) {
+  if (id === null || id === undefined) return null;
+  const links = graph._links ?? graph.links;
+  if (links instanceof Map) return links.get(id) ?? null;
+  if (Array.isArray(links)) return links.find(link => link?.id === id) ?? null;
+  return links && typeof links === "object" ? links[id] ?? null : null;
+}
+
+// LiteGraph's own slot rule: an empty or "*" type takes any type, and
+// comma-separated lists fit when they share a type, ignoring case.
+export function compatible(output, input) {
+  const a = output ? String(output) : "", b = input ? String(input) : "";
+  if (!a || !b || a === "*" || b === "*" || a === b) return true;
+  const right = b.toLowerCase().split(",");
+  return a.toLowerCase().split(",").some(type => right.includes(type));
+}
+
+// New nodes go to the right of the canvas's nodes, top-aligned and stacked,
+// so the person's view and the existing layout stay where they are.
+function placer(graph) {
+  let right = null, top = null;
+  for (const node of graphNodes(graph) ?? []) {
+    const pos = node?.pos, size = node?.size;
+    if (!pos || !size || ![pos[0], pos[1], size[0]].every(Number.isFinite)) continue;
+    right = right === null ? pos[0] + size[0] : Math.max(right, pos[0] + size[0]);
+    top = top === null ? pos[1] : Math.min(top, pos[1]);
+  }
+  const x = (right ?? 0) + 60;
+  let y = top ?? 0;
+  return node => {
+    node.pos = [x, y];
+    y += (Number.isFinite(node.size?.[1]) ? node.size[1] : 100) + 60;
+  };
+}
+
+// One operation checked against the live canvas: the change to make, or the
+// reason it is refused. A change names the nodes it touches, the node it
+// removes and the input slot it links, for the rules across the edit.
+function check(graph, op, index, batch) {
   const refuse = reason => ({ refused: `ops[${index}]: ${reason}` });
+  const absent = id => refuse(`node ${JSON.stringify(id)} is not on the canvas`);
   if (!plain(op) || typeof op.op !== "string") return refuse("an operation is an object with op");
-  const node = typeof op.node === "string" && /^(0|[1-9][0-9]{0,15})$/.test(op.node) ? graph.getNodeById(Number(op.node)) : null;
-  if (!node || node.graph !== graph) return refuse(`node ${JSON.stringify(op.node)} is not on the canvas`);
+  if (op.op === "add_node") {
+    if (!exact(op, ["op", "type"]) || typeof op.type !== "string" || !op.type || op.type.length > 256)
+      return refuse("add_node takes type, a ComfyUI node class such as KSampler");
+    const lite = batch.LiteGraph, types = lite?.registered_node_types;
+    if (typeof lite?.createNode !== "function" || !types || typeof types !== "object" || typeof graph.add !== "function")
+      return refuse("this ComfyUI frontend offers no node types OpenAbstractions can add");
+    if (!Object.prototype.hasOwnProperty.call(types, op.type)) return refuse(`ComfyUI has no node type ${JSON.stringify(op.type)}`);
+    let node = null;
+    return { nodes: [], adds: true,
+      apply: () => {
+        node = lite.createNode(op.type);
+        if (!node) throw Error("createNode answered nothing");
+        batch.place(node);
+        graph.add(node);
+      },
+      check: () => node !== null && nodeOn(graph, String(node.id)) === node,
+      id: () => String(node.id) };
+  }
+  if (op.op === "connect" || op.op === "disconnect") {
+    if (!exact(op, ["op", "from", "from_slot", "to", "to_slot"]))
+      return refuse(`${op.op} takes from, from_slot, to and to_slot as graph.read lists a link`);
+    const from = nodeOn(graph, op.from), to = nodeOn(graph, op.to);
+    if (!from) return absent(op.from);
+    if (!to) return absent(op.to);
+    const output = Number.isSafeInteger(op.from_slot) && op.from_slot >= 0 ? from.outputs?.[op.from_slot] : null;
+    const input = Number.isSafeInteger(op.to_slot) && op.to_slot >= 0 ? to.inputs?.[op.to_slot] : null;
+    if (!output) return refuse(`node ${op.from} has no output slot ${JSON.stringify(op.from_slot)}`);
+    if (!input) return refuse(`node ${op.to} has no input slot ${JSON.stringify(op.to_slot)}`);
+    const joined = link => link != null && String(link.origin_id) === op.from && link.origin_slot === op.from_slot &&
+      String(link.target_id) === op.to && link.target_slot === op.to_slot;
+    const current = () => linkById(graph, to.inputs?.[op.to_slot]?.link);
+    const touched = { nodes: [op.from, op.to], input: [op.to, op.to_slot] };
+    if (op.op === "disconnect") {
+      if (!joined(current()))
+        return refuse(`no link joins node ${op.from} slot ${op.from_slot} to node ${op.to} slot ${op.to_slot}; graph.read lists the links`);
+      if (typeof to.disconnectInput !== "function") return refuse("this ComfyUI frontend offers no disconnect OpenAbstractions can use");
+      return { ...touched, apply: () => to.disconnectInput(op.to_slot), check: () => to.inputs?.[op.to_slot]?.link == null };
+    }
+    if (from === to) return refuse("a node does not connect to itself");
+    if (!compatible(output.type, input.type))
+      return refuse(`output ${output.name} (${output.type}) of node ${op.from} does not fit input ${input.name} (${input.type}) of node ${op.to}`);
+    if (typeof from.connect !== "function") return refuse("this ComfyUI frontend offers no connect OpenAbstractions can use");
+    // A link that is already there stays; connect replaces any other link
+    // into the input, as the person's own drag does.
+    const present = joined(current());
+    return { ...touched,
+      apply: () => { if (!present && !from.connect(op.from_slot, to, op.to_slot)) throw Error("connect refused"); },
+      check: () => joined(current()) };
+  }
+  const node = nodeOn(graph, op.node);
+  if (op.op === "remove_node") {
+    if (!exact(op, ["op", "node"])) return refuse("remove_node takes node");
+    if (!node) return absent(op.node);
+    if (node.removable === false) return refuse(`node ${op.node} is marked as not removable`);
+    if (typeof graph.remove !== "function") return refuse("this ComfyUI frontend offers no remove OpenAbstractions can use");
+    return { nodes: [op.node], removes: op.node, apply: () => graph.remove(node), check: () => nodeOn(graph, op.node) === null };
+  }
+  if (op.op !== "set_widget" && op.op !== "set_mode")
+    return refuse(`op ${JSON.stringify(op.op)} is not set_widget, set_mode, add_node, remove_node, connect or disconnect`);
+  if (!node) return absent(op.node);
   if (op.op === "set_mode") {
     if (!exact(op, ["op", "node", "mode"]) || !(op.mode in MODE_VALUES)) return refuse("set_mode takes node and mode: always, bypass or mute");
-    return { apply: () => { const mode = MODE_VALUES[op.mode]; if (typeof node.changeMode === "function") node.changeMode(mode); else node.mode = mode; },
+    return { nodes: [op.node], apply: () => { const mode = MODE_VALUES[op.mode]; if (typeof node.changeMode === "function") node.changeMode(mode); else node.mode = mode; },
       check: () => (node.mode ?? 0) === MODE_VALUES[op.mode] };
   }
-  if (op.op !== "set_widget") return refuse(`op ${JSON.stringify(op.op)} is not set_widget or set_mode`);
   if (!exact(op, ["op", "node", "widget", "value"]) || typeof op.widget !== "string") return refuse("set_widget takes node, widget and value");
   const found = (node.widgets ?? []).filter(w => w?.name === op.widget);
   const widget = found[0], kind = widget ? widgetKind(node, widget) : null;
@@ -244,12 +345,34 @@ function check(graph, op, index) {
     const values = comboValues(widget, node);
     if (!values || !values.includes(value)) return refuse(`${op.widget} has no choice ${JSON.stringify(value)}; graph.choices lists them`);
   }
-  return { apply: () => writeWidget(node, widget, value), check: () => widget.value === value };
+  return { nodes: [op.node], apply: () => writeWidget(node, widget, value), check: () => widget.value === value };
+}
+
+// The rules across one edit's operations: a node the edit removes appears in
+// no other operation, each input slot takes one link operation, and the
+// canvas stays within the nodes graph.read lists.
+function batchRule(graph, changes) {
+  const removed = new Map(), inputs = new Set();
+  for (const [index, change] of changes.entries()) if (change.removes && !removed.has(change.removes)) removed.set(change.removes, index);
+  for (const [index, change] of changes.entries()) {
+    for (const id of change.nodes) {
+      if (removed.has(id) && removed.get(id) !== index) return `ops[${index}]: node ${id} is removed by ops[${removed.get(id)}] in this edit`;
+    }
+    if (change.input) {
+      const [to, slot] = change.input, key = `${to}:${slot}`;
+      if (inputs.has(key)) return `ops[${index}]: input slot ${slot} of node ${to} has another link operation in this edit`;
+      inputs.add(key);
+    }
+  }
+  const adds = changes.filter(change => change.adds).length;
+  if (adds && (graphNodes(graph)?.length ?? 0) - removed.size + adds > MAX_NODES) return `the canvas holds at most ${MAX_NODES} nodes graph.read lists`;
+  return null;
 }
 
 // owners: queueState() answers the frontend's queue settings store or null
 // when this frontend does not expose it; api is ComfyUI's api object, whose
-// queuePrompt the page's own Queue calls.
+// queuePrompt the page's own Queue calls; LiteGraph is the frontend's
+// LiteGraph global, whose createNode and registered node types add_node uses.
 export function graphView(app, owners) {
   let epoch = null, sequence = 0, view = null;
   let status = "unavailable";
@@ -290,12 +413,14 @@ export function graphView(app, owners) {
   const showsRoot = graph => app.canvas?.graph === graph;
   function edit(graph, ops) {
     if (!Array.isArray(ops) || ops.length < 1 || ops.length > MAX_OPS) return { outcome: "invalid", answer: { reason: `ops holds 1 to ${MAX_OPS} operations` } };
-    const changes = [];
+    const changes = [], batch = { LiteGraph: owners.LiteGraph, place: placer(graph) };
     for (const [index, op] of ops.entries()) {
-      const change = check(graph, op, index);
+      const change = check(graph, op, index, batch);
       if (change.refused) return { outcome: "invalid", answer: { reason: change.refused } };
       changes.push(change);
     }
+    const rule = batchRule(graph, changes);
+    if (rule) return { outcome: "invalid", answer: { reason: rule } };
     // ComfyUI's queue settings: with auto queue on, an edit would start a run.
     // A frontend without the store keeps editing.
     const queue = owners.queueState?.();
@@ -317,7 +442,11 @@ export function graphView(app, owners) {
       return { outcome: "unknown" };
     }
     try { app.canvas?.setDirty?.(true, true); } catch { /* redraw only */ }
-    return { outcome: "applied", projection: capture(), answer: { applied: changes.length } };
+    const answer = { applied: changes.length };
+    // The ids the added nodes took, in the order of their operations.
+    const added = changes.filter(change => change.adds).map(change => change.id());
+    if (added.length) answer.added = added;
+    return { outcome: "applied", projection: capture(), answer };
   }
   function choices(graph, args) {
     if (!exact(args, ["node", "widget", "query", "cursor"]) || typeof args.node !== "string" || typeof args.widget !== "string" ||

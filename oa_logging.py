@@ -99,7 +99,7 @@ def status():
 def configure(machine_factory=None):
     """Supply independently configured trust for an embedding or a test.
 
-    The factory returns an object with resolve_log(). The handler calls it at
+    The factory returns an object with resolve_logging_sink(). The handler calls it at
     its first delivery and again to rebind when the service disappears. Call
     install() afterwards. No argument restores default installed-runtime
     discovery through the extension's relay.
@@ -265,7 +265,7 @@ def install(limiter=None):
         return _not_attached(SDK_UNAVAILABLE, "the OA facade and logging Python packages are missing: %r" % (error,))
 
     def resolve():
-        return factory().resolve_log(scope=Scope.LOCAL)
+        return factory().resolve_logging_sink(scope=Scope.LOCAL)
 
     handler = _handler_class(ServiceHandler)(resolve, limiter=limiter, program=PROGRAM,
                                              max_message_bytes=MAX_MESSAGE_BYTES, write_timeout=WRITE_TIMEOUT,

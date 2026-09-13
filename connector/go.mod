@@ -19,7 +19,7 @@ require (
 	github.com/openabstractions/abstraction-download/go v0.8.1 // indirect
 	github.com/openabstractions/abstraction-inference/go v0.8.1 // indirect
 	github.com/openabstractions/abstraction-job/go v0.8.1 // indirect
-	github.com/openabstractions/abstraction-logging/go v0.8.1 // indirect
+	github.com/openabstractions/abstraction-logging/go v0.8.1
 	github.com/openabstractions/abstraction-model/go v0.8.1 // indirect
 	github.com/openabstractions/abstraction-rights/go v0.8.1 // indirect
 	github.com/openabstractions/abstraction-router/go v0.8.1 // indirect

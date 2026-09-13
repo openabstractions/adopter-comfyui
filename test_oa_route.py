@@ -1,7 +1,7 @@
 """Every OpenAbstractions call this package makes leaves through oa_route.
 
 With the "OpenAbstractions for ComfyUI" extension's relay registered, each
-Machine, Jobs.restore_installed and Library gets the relay's library; without
+Machine, restored job binding and Library gets the relay's library; without
 it, the SDK's own. Runs without ComfyUI or a runtime.
 """
 
@@ -41,7 +41,7 @@ class Recorder:
     def __init__(self, *args, **options):
         Recorder.made.append(options)
 
-    def resolve_applications(self, **_):
+    def resolve_applications_v2(self, **_):
         return self
 
 
@@ -118,7 +118,7 @@ class Route(unittest.TestCase):
              mock.patch.object(wire, "ResolverClient", return_value=resolver), \
              mock.patch.object(Recorder, "resolve_resource_leases", create=True, return_value=resource), \
              mock.patch.object(Recorder, "resolve_job_inventory", create=True, return_value=work), \
-             mock.patch.object(Recorder, "resolve_jobs", create=True, return_value=jobs):
+             mock.patch.object(Recorder, "resolve_job_acceptance", create=True, return_value=jobs):
             route.configure_startup({"ABSTRACTION_COMFYUI_DEVELOPMENT_PROGRAM": "runtime",
                                      "ABSTRACTION_COMFYUI_DEVELOPMENT_ENDPOINT": "resolver-endpoint"})
             token = card._new_cancellation()
@@ -192,13 +192,14 @@ class Route(unittest.TestCase):
         service = self.load("service")
         import abstraction.facade.jobs as jobs
         restored = []
-        original = jobs.Jobs.restore_installed
-        jobs.Jobs.restore_installed = classmethod(lambda cls, *args, **options: restored.append(options))
+        original = jobs.restore_jobs
+        jobs.restore_jobs = lambda machine, *args, **options: restored.append(machine)
         try:
             service._restore({"endpoint": "e", "owner": "o"}, (), 0.0)
         finally:
-            jobs.Jobs.restore_installed = original
-        self.assertIs(restored[0]["library"], self.relay.relay_library)
+            jobs.restore_jobs = original
+        self.assertIsInstance(restored[0], Recorder)
+        self.assertIs(Recorder.made[-1]["library"], self.relay.relay_library)
 
     def test_the_rights_subject_is_the_helper(self):
         self.assertTrue(self.load("service").rights_program().endswith("helper\\python.exe"))

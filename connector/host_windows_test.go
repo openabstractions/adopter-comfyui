@@ -5,7 +5,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -36,6 +38,24 @@ import (
 // for a portable ComfyUI's python.exe -s main.py. With OA_STANDIN_FOREIGN
 // naming a channel file, the binary is a foreign process trying that channel.
 func TestMain(m *testing.M) {
+	// A copy of this binary stands in for a connector's register-self.
+	if len(os.Args) == 2 && os.Args[1] == "register-self" && os.Getenv("OA_STANDIN_REGISTER") == "1" {
+		fmt.Println(`{"outcome":"applied"}`)
+		os.Exit(0)
+	}
+	// The connector starts "<connector> output-relay" beside a server it
+	// starts; this binary's relay writes its records to the file
+	// OA_STANDIN_RELAY_RECORDS names, one JSON object per line.
+	if len(os.Args) == 2 && os.Args[1] == outputRelayOperation {
+		if err := runOutputRelay(os.Stdout, standInRecords(os.Getenv("OA_STANDIN_RELAY_RECORDS"))); err != nil {
+			fmt.Fprintln(os.Stderr, "comfyui-connector:", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	if os.Getenv("OA_STANDIN_PRINT") != "" {
+		os.Exit(standInPrinter(os.Getenv("OA_STANDIN_PRINT")))
+	}
 	if file := os.Getenv("OA_STANDIN_FOREIGN"); file != "" {
 		os.Exit(foreignClient(file))
 	}
@@ -116,7 +136,7 @@ func standInGraph(conn io.ReadWriter) {
 			return
 		}
 		switch m["type"] {
-		case "agent_stop":
+		case agentStopMessage, personStopMessage:
 			outcome := "unavailable"
 			if key := os.Getenv(agentStopEnvironment); key != "" && m["key"] == key {
 				outcome = "requested"
@@ -124,6 +144,17 @@ func standInGraph(conn io.ReadWriter) {
 			if send(map[string]any{"type": "agent_stop_result", "id": m["id"], "outcome": outcome}) != nil {
 				return
 			}
+		case takeoverMessage:
+			// A server OA started drains its empty queue and ends, as the
+			// node pack does (node/oa_listening.py AgentStop).
+			if os.Getenv(agentStopEnvironment) == "" {
+				if send(map[string]any{"type": "agent_stop_result", "id": m["id"], "outcome": "unavailable"}) != nil {
+					return
+				}
+				continue
+			}
+			_ = send(map[string]any{"type": "agent_stop_result", "id": m["id"], "outcome": "requested"})
+			os.Exit(0)
 		case "arm":
 			generation, _ = m["generation"].(string)
 			if send(map[string]any{"type": "arm_ack", "generation": generation, "nonce": m["nonce"]}) != nil ||
@@ -233,8 +264,29 @@ func standInComfy() int {
 			"status":  map[string]any{"status_str": "success", "completed": true},
 			"outputs": map[string]any{"9": map[string]any{"3d": []map[string]any{{"filename": standInOutput, "subfolder": "", "type": "output"}}}}}})
 	})
+	// The adapter follows a prompt on the status ComfyUI pushes over /ws.
+	routes.HandleFunc("/ws", standInEvents)
 	_ = http.Serve(listener, routes)
 	return 0
+}
+
+// standInEvents answers ComfyUI's /ws upgrade (RFC 6455), sends the status a
+// new socket gets, and holds the stream until the client ends it.
+func standInEvents(w http.ResponseWriter, r *http.Request) {
+	sum := sha1.Sum([]byte(r.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	conn, buffered, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	status := []byte(`{"type":"status","data":{"status":{"exec_info":{"queue_remaining":0}}}}`)
+	_, _ = buffered.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+		"Sec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(sum[:]) + "\r\n\r\n")
+	_, _ = buffered.Write(append([]byte{0x81, byte(len(status))}, status...))
+	if buffered.Flush() != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, buffered)
 }
 
 // standInEnvironment makes the next stand-in report base's ComfyUI at report.
@@ -262,7 +314,7 @@ func startStandIn(t *testing.T) *exec.Cmd {
 
 func waitFile(t *testing.T, path string) {
 	t.Helper()
-	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(testWait(t)); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		if _, err := os.Stat(path); err == nil {
 			return
 		}
@@ -324,7 +376,7 @@ var shownMu sync.Mutex
 // waitShown waits until n pages were shown and returns them.
 func waitShown(t *testing.T, shown *[]string, n int) []string {
 	t.Helper()
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(testWait(t)); ; time.Sleep(20 * time.Millisecond) {
 		shownMu.Lock()
 		pages := append([]string(nil), *shown...)
 		shownMu.Unlock()
@@ -376,7 +428,7 @@ func adapterRequest(t *testing.T, graph *nativeGraphBridge, request map[string]a
 // nextFrame is the next relayed frame of the given type.
 func nextFrame(t *testing.T, frames <-chan map[string]any, kind string) map[string]any {
 	t.Helper()
-	timeout := time.After(30 * time.Second)
+	timeout := time.After(testWait(t))
 	for {
 		select {
 		case m, ok := <-frames:
@@ -405,7 +457,7 @@ func serve(t *testing.T, h *host, ctx context.Context) (<-chan error, <-chan str
 	case <-ready:
 	case err := <-done:
 		t.Fatalf("not served: %v", err)
-	case <-time.After(60 * time.Second):
+	case <-time.After(testWait(t)):
 		t.Fatal("ComfyUI was not served")
 	}
 	return done, ready
@@ -457,6 +509,9 @@ func TestPortableComfyIsStartedServedAndStopped(t *testing.T) {
 	if stopped := h.requestAgentStop(); stopped != 'A' {
 		t.Fatalf("portable request did not reach the exact node: %q", stopped)
 	}
+	if stopped := h.requestPersonStop(); stopped != 'A' {
+		t.Fatalf("the person's stop did not reach the exact node: %q", stopped)
+	}
 	if err := getQueue(port); err != nil {
 		t.Fatal(err)
 	}
@@ -466,7 +521,7 @@ func TestPortableComfyIsStartedServedAndStopped(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(testWait(t)):
 		t.Fatal("the owned ComfyUI did not stop")
 	}
 	if err := getQueue(port); err == nil {
@@ -477,6 +532,9 @@ func TestPortableComfyIsStartedServedAndStopped(t *testing.T) {
 	}
 	if stopped := h.requestAgentStop(); stopped != 'U' {
 		t.Fatalf("retired portable start can still receive stop: %q", stopped)
+	}
+	if stopped := h.requestPersonStop(); stopped != 'U' {
+		t.Fatalf("retired portable start can still receive the person's stop: %q", stopped)
 	}
 }
 
@@ -525,7 +583,7 @@ func TestARunningComfyIsAttachedAndNeverStopped(t *testing.T) {
 	if pages := waitShown(t, shown, 1); h.owned || len(pages) != 1 || !strings.HasPrefix(pages[0], graphPage(port)) {
 		t.Fatalf("owned=%v shown=%v", h.owned, pages)
 	}
-	if _, ok := readStarted(h.folders.Local, comfyApplication); ok || h.requestAgentStop() != 'U' {
+	if _, ok := readStarted(h.folders.Local, comfyApplication); ok || h.requestAgentStop() != 'U' || h.requestPersonStop() != 'U' {
 		t.Fatal("the person's attached ComfyUI acquired a connector stop")
 	}
 	cancel()
@@ -544,7 +602,7 @@ func TestARunningComfyIsAttachedAndNeverStopped(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(testWait(t)):
 		t.Fatal("the attached ComfyUI's exit did not end the serving")
 	}
 }
@@ -671,19 +729,18 @@ func TestDesktopIsLaunchedThenAttached(t *testing.T) {
 				defer mu.Unlock()
 				return len(launched), len(checked), len(armed)
 			}
-			waitChecked := func(n int) {
-				for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-					if _, c, _ := counts(); c >= n {
-						return
-					}
-				}
-			}
+			want := map[bool]int{true: 1, false: 0}[continuous]
 			ctx, cancel := context.WithCancel(context.Background())
 			done, _ := serve(t, h, ctx)
 			port, _ := served(t, h)
-			waitChecked(1)
+			// The arm follows the continuity check; wait for both.
+			for deadline := time.Now().Add(testWait(t)); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+				if _, c, a := counts(); c >= 1 && a >= want {
+					break
+				}
+			}
+			// A second launch, check, arm or page must not follow.
 			time.Sleep(200 * time.Millisecond)
-			want := map[bool]int{true: 1, false: 0}[continuous]
 			if l, c, a := counts(); l != 1 || c != 1 || a != want || len(waitShown(t, shown, 0)) != 0 || h.owned {
 				t.Fatalf("launched=%d checked=%d armed=%d shown=%v owned=%v", l, c, a, waitShown(t, shown, 0), h.owned)
 			}
@@ -756,6 +813,62 @@ func TestAFolderComfyGetsNoDesktopArm(t *testing.T) {
 
 // A report naming another ComfyUI is never served, and a ComfyUI the
 // connector knows no program for is the person's to start.
+// The connector learns that ComfyUI listens when the node pack writes its
+// report: the write wakes the wait, which reads no file on a timer. A started
+// process that exits first ends the wait at once.
+func TestTheReportsWriteEndsTheWaitForAListeningComfy(t *testing.T) {
+	root := t.TempDir()
+	base := filepath.Join(root, "ComfyUI")
+	install, err := findInstall(nodePack(t, base), accountFolders{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := filepath.Join(root, "report", listeningName)
+	h, _ := testHost(t, install, report)
+	exited := make(chan struct{})
+	ended := make(chan error, 1)
+	go func() { _, err := h.waitListening(context.Background(), exited, nil); ended <- err }()
+	select {
+	case err := <-ended:
+		t.Fatalf("the wait ended with no report: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(exited)
+	select {
+	case err := <-ended:
+		if err == nil || !strings.Contains(err.Error(), "exited before it listened") {
+			t.Fatal(err)
+		}
+	case <-time.After(testWait(t)):
+		t.Fatal("the started process's exit did not end the wait")
+	}
+	standInEnvironment(t, report, base)
+	go func() {
+		r, err := h.waitListening(context.Background(), nil, nil)
+		if err == nil && r.Base != base {
+			err = fmt.Errorf("served %s", r.Base)
+		}
+		ended <- err
+	}()
+	time.Sleep(200 * time.Millisecond)
+	startStandIn(t)
+	select {
+	case err := <-ended:
+		if err != nil {
+			_, now := h.current(nil)
+			entries, _ := os.ReadDir(filepath.Dir(report))
+			var names []string
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			t.Fatalf("%v; read now: %v; folder %v", err, now, names)
+		}
+	case <-time.After(testWait(t)):
+		_, err := h.current(nil)
+		t.Fatalf("the report's write did not end the wait: %v", err)
+	}
+}
+
 func TestAForeignReportIsNotServedAndAnUnknownComfyIsThePersons(t *testing.T) {
 	root := t.TempDir()
 	base := filepath.Join(root, "ComfyUI")
@@ -918,6 +1031,21 @@ func (m *mcp) tool(name string, arguments any) map[string]any {
 	return value
 }
 
+// testAppModelLibrary is the library OA_APPMODEL_TEST_LIBRARY names
+// (adopters/comfyui/run_suite.py builds it from this source), else the
+// installed runtime's application-model library.
+func testAppModelLibrary(t *testing.T) string {
+	t.Helper()
+	if built := os.Getenv("OA_APPMODEL_TEST_LIBRARY"); built != "" {
+		return built
+	}
+	library, err := runtimeLibrary(appmodelLibraryName)
+	if err != nil {
+		t.Skip(err)
+	}
+	return library
+}
+
 func pythonProgram(t *testing.T) string {
 	t.Helper()
 	launcher, err := exec.LookPath("py")
@@ -931,36 +1059,22 @@ func pythonProgram(t *testing.T) string {
 	return strings.TrimSpace(string(out))
 }
 
-// The connector end to end, with a stand-in ComfyUI in place of the
-// person's: the adapter (node/oa_native_host.py with the SDK the node pack
-// carries, the installed runtime's application-model library) answers the
-// owned host's MCP frames; open attaches to the stand-in once it reports
-// {pid, port}; workflow.list reads its HTTP API on the reported port.
-// Presence and the runtime's gateway are left out.
-func TestTheAdapterDrivesAStandInComfyThroughTheConnector(t *testing.T) {
-	python := pythonProgram(t)
-	library, err := runtimeLibrary(appmodelLibraryName)
-	if err != nil {
-		t.Skip(err)
-	}
-	root := t.TempDir()
-	base := filepath.Join(root, "ComfyUI")
-	connector := nodePack(t, base)
-	install, err := findInstall(connector, accountFolders{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	install.Python = python
-	adapterNodePack(t, install.Node)
-	report := filepath.Join(root, listeningName)
-	standInEnvironment(t, report, base)
-	startStandIn(t)
-	waitFile(t, report)
-	h, shown := testHost(t, install, report)
-	startup := newNativeStartup(h.run)
-	h.browserFailed, startup.reopen = startup.browserFailed, h.reopen
-	defer startup.close()
+// adapterRun is one adapter (node/oa_native_host.py) the test started for
+// a host, with its MCP session.
+type adapterRun struct {
+	session   *mcp
+	process   *supervision.Process
+	stdin     *os.File
+	retired   chan struct{}
+	ended     bool
+	initReply map[string]any
+}
 
+// startAdapter starts the adapter for h's startup as runHost does: the
+// connector's adapter environment, the four private pipes, the phase push
+// and the control answers. It initializes MCP.
+func startAdapter(t *testing.T, h *host, install comfyInstall, startup *nativeStartup, library string) *adapterRun {
+	t.Helper()
 	fromAdapter, adapterWrite, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -982,7 +1096,7 @@ func TestTheAdapterDrivesAStandInComfyThroughTheConnector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env, err := (supervision.CleanEnvironment{Temp: t.TempDir(), Set: []string{"PYTHONNOUSERSITE=1", "PYTHONDONTWRITEBYTECODE=1"}}).Build()
+	env, err := adapterEnvironment(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -992,11 +1106,23 @@ func TestTheAdapterDrivesAStandInComfyThroughTheConnector(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stderr bytes.Buffer
+	var stderrMu sync.Mutex
 	stderrRead, stderrWrite, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() { _, _ = io.Copy(&stderr, stderrRead) }()
+	go func() {
+		buffer := make([]byte, 4096)
+		for {
+			n, err := stderrRead.Read(buffer)
+			stderrMu.Lock()
+			stderr.Write(buffer[:n])
+			stderrMu.Unlock()
+			if err != nil {
+				return
+			}
+		}
+	}()
 	settings.Stdin, settings.Stdout, settings.Stderr = stdinRead, stdoutWrite, stderrWrite
 	p, err := supervision.Start(context.Background(), settings)
 	if err != nil {
@@ -1005,23 +1131,68 @@ func TestTheAdapterDrivesAStandInComfyThroughTheConnector(t *testing.T) {
 	for _, file := range []*os.File{adapterRead, adapterWrite, graph.adapterRead, graph.adapterWrite, stdinRead, stdoutWrite, stderrWrite} {
 		_ = file.Close()
 	}
-	retired := make(chan struct{})
+	run := &adapterRun{process: p, stdin: stdinWrite, retired: make(chan struct{})}
+	pushes, stopPushes := context.WithCancel(context.Background())
+	go startup.pushPhases(pushes, graph.toAdapterFrame, graph.endAdapter)
 	go func() {
-		_ = nativeControlWith(fromAdapter, toAdapter, startup, func() { close(retired) }, graph.acknowledgeArm, h.attachment, h.browserPage)
+		_ = nativeControlWith(fromAdapter, toAdapter, startup, func() { close(run.retired) }, graph.acknowledgeArm, h.attachment, h.browserPage)
 	}()
-	ended := false
-	defer func() {
-		if !ended {
+	t.Cleanup(func() {
+		stopPushes()
+		if !run.ended {
 			_ = p.Stop()
 			_, _ = p.Wait()
 		}
 		if t.Failed() {
+			stderrMu.Lock()
 			t.Log("adapter output:\n" + stderr.String())
+			stderrMu.Unlock()
 		}
-	}()
-	session := &mcp{t: t, in: stdinWrite, out: stdoutRead}
-	if reply := session.call("initialize", map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "fixture", "version": "1"}}); reply["result"] == nil {
-		t.Fatalf("initialize: %v", reply)
+	})
+	run.session = &mcp{t: t, in: stdinWrite, out: stdoutRead}
+	run.initReply = run.session.call("initialize", map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "fixture", "version": "1"}})
+	if run.initReply["result"] == nil {
+		t.Fatalf("initialize: %v", run.initReply)
+	}
+	return run
+}
+
+// The connector end to end, with a stand-in ComfyUI in place of the
+// person's: the adapter (node/oa_native_host.py with the SDK the node pack
+// carries, the installed runtime's application-model library) answers the
+// owned host's MCP frames; open attaches to the stand-in once it reports
+// {pid, port}, and the adapter learns the phase from the connector's push;
+// workflow.list reads its HTTP API on the reported port. The adapter
+// announces the connector's build version. Presence and the runtime's
+// gateway are left out.
+func TestTheAdapterDrivesAStandInComfyThroughTheConnector(t *testing.T) {
+	python := pythonProgram(t)
+	library := testAppModelLibrary(t)
+	root := t.TempDir()
+	base := filepath.Join(root, "ComfyUI")
+	connector := nodePack(t, base)
+	install, err := findInstall(connector, accountFolders{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	install.Python = python
+	adapterNodePack(t, install.Node)
+	report := filepath.Join(root, listeningName)
+	standInEnvironment(t, report, base)
+	startStandIn(t)
+	waitFile(t, report)
+	h, shown := testHost(t, install, report)
+	startup := newNativeStartup(h.run)
+	h.browserFailed, startup.reopen = startup.browserFailed, h.reopen
+	defer startup.close()
+
+	previous := packVersion
+	packVersion = "9.8.7"
+	t.Cleanup(func() { packVersion = previous })
+	run := startAdapter(t, h, install, startup, library)
+	session, stdinWrite, retired, p := run.session, run.stdin, run.retired, run.process
+	if info, _ := run.initReply["result"].(map[string]any)["serverInfo"].(map[string]any); info["version"] != "9.8.7" {
+		t.Fatalf("the adapter announces %v, not the build's version", info)
 	}
 	if opened := session.tool("open", map[string]any{}); opened["outcome"] != "applied" {
 		t.Fatalf("open: %v", opened)
@@ -1064,7 +1235,7 @@ func TestTheAdapterDrivesAStandInComfyThroughTheConnector(t *testing.T) {
 	// channel: graph.read reads KSampler 7, graph.edit edits it, graph.run
 	// queues it on the page and job.status answers its output.
 	var graphContext map[string]any
-	for deadline := time.Now().Add(30 * time.Second); graphContext == nil && time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+	for deadline := time.Now().Add(testWait(t)); graphContext == nil && time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
 		for _, row := range session.tool("app_contexts", map[string]any{})["contexts"].([]any) {
 			if r, ok := row.(map[string]any)["context"].(map[string]any); ok && r["context"] == "graph" {
 				graphContext = r
@@ -1143,7 +1314,7 @@ func TestTheAdapterDrivesAStandInComfyThroughTheConnector(t *testing.T) {
 		t.Fatalf("graph.run: %v", ran)
 	}
 	var status map[string]any
-	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+	for deadline := time.Now().Add(testWait(t)); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
 		answer := command("job.status", map[string]any{"job": job}, "")
 		status, _ = answer["effects"].(map[string]any)
 		if status != nil && status["state"] != "queued" && status["state"] != "running" {
@@ -1165,7 +1336,7 @@ func TestTheAdapterDrivesAStandInComfyThroughTheConnector(t *testing.T) {
 	_ = stdinWrite.Close()
 	select {
 	case <-retired:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testWait(t)):
 		t.Fatal("mediation did not retire")
 	}
 	if err := getQueue(port); err != nil {
@@ -1182,12 +1353,86 @@ func TestTheAdapterDrivesAStandInComfyThroughTheConnector(t *testing.T) {
 	}()
 	select {
 	case err := <-exited:
-		ended = true
+		run.ended = true
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(testWait(t)):
 		t.Fatal("the adapter did not end once its ComfyUI was no longer served")
+	}
+}
+
+// A ComfyUI that exits while the host mediates: the connector pushes the
+// final phase, a command waiting on the start answers why at once, and the
+// adapter's E ends the host after that answer, with no grace period.
+func TestAnEndedComfyEndsTheHostOnceTheAdapterAnswered(t *testing.T) {
+	python := pythonProgram(t)
+	library := testAppModelLibrary(t)
+	root := t.TempDir()
+	base := filepath.Join(root, "ComfyUI")
+	install, err := findInstall(nodePack(t, base), accountFolders{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	install.Python = python
+	adapterNodePack(t, install.Node)
+	report := filepath.Join(root, listeningName)
+	standInEnvironment(t, report, base)
+	comfy := startStandIn(t)
+	waitFile(t, report)
+	h, _ := testHost(t, install, report)
+	startup := newNativeStartup(h.run)
+	h.browserFailed, startup.reopen = startup.browserFailed, h.reopen
+	hostEnded := make(chan struct{})
+	startup.ended = func() { close(hostEnded) }
+	defer startup.close()
+	run := startAdapter(t, h, install, startup, library)
+	if opened := run.session.tool("open", map[string]any{}); opened["outcome"] != "applied" {
+		t.Fatalf("open: %v", opened)
+	}
+	// The startup context, followed by app_changes as the gateway does.
+	var startupRef map[string]any
+	var revision string
+	for _, row := range run.session.tool("app_contexts", map[string]any{})["contexts"].([]any) {
+		if r, ok := row.(map[string]any)["context"].(map[string]any); ok && r["context"] == "startup" {
+			startupRef, revision = r, row.(map[string]any)["revision"].(string)
+		}
+	}
+	if startupRef == nil {
+		t.Fatal("no startup context")
+	}
+	if err := comfy.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	for exited := false; !exited; {
+		batch := run.session.tool("app_changes", map[string]any{"context": startupRef, "after_revision": revision, "wait_ms": 30000})
+		if batch["outcome"] != "page" {
+			t.Fatalf("app_changes: %v", batch)
+		}
+		revision, _ = batch["revision"].(string)
+		raw, _ := json.Marshal(batch["changes"])
+		exited = strings.Contains(string(raw), `"exited"`)
+		if !exited && len(batch["changes"].([]any)) == 0 {
+			t.Fatal("the startup context did not change after ComfyUI exited")
+		}
+	}
+	var workflows map[string]any
+	for _, row := range run.session.tool("app_contexts", map[string]any{})["contexts"].([]any) {
+		if r, ok := row.(map[string]any)["context"].(map[string]any); ok && r["context"] == "workflows" {
+			workflows = r
+		}
+	}
+	if workflows != nil {
+		answer := run.session.tool("workflow.list", map[string]any{"context": workflows, "arguments": map[string]any{}, "mode": "apply",
+			"expected_revision": "", "idempotency_key": ""})
+		if !strings.Contains(fmt.Sprint(answer["reason"]), "backend:exited") {
+			t.Fatalf("a command after the exit: %v", answer)
+		}
+	}
+	select {
+	case <-hostEnded:
+	case <-time.After(testWait(t)):
+		t.Fatal("the adapter's E did not end the host")
 	}
 }
 
@@ -1240,7 +1485,7 @@ func TestAnAttachedComfyCarriesTheGraphBothWays(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(testWait(t)):
 		t.Fatal("the attached ComfyUI's exit did not end the serving")
 	}
 	if _, err := os.Stat(channelFile(root, comfy.Process.Pid)); !os.IsNotExist(err) {

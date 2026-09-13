@@ -17,12 +17,14 @@ import (
 	wire "github.com/openabstractions/abstraction-facade/go-core/go/abstraction/facade"
 	applications "github.com/openabstractions/abstraction-facade/go/abstraction/facade/applications"
 	"github.com/openabstractions/abstraction-identity/listen"
+	logwire "github.com/openabstractions/abstraction-logging/go/abstraction/logging"
 )
 
-// The owned host's lifetime pieces: the startup state the adapter polls, the
-// fixed control requests it sends, the application presence and the
-// lifecycle events. The adapter (adopters/comfyui/node/oa_native_host.py)
-// sends one byte per request over a private pipe:
+// The owned host's lifetime pieces: the startup state it pushes to the
+// adapter, the fixed control requests the adapter sends, the application
+// presence and the lifecycle events. The adapter
+// (adopters/comfyui/node/oa_native_host.py) sends one byte per request over
+// a private pipe:
 //
 //	O open          A delivered, U unavailable
 //	P phase         I idle, V starting, D Comfy Desktop open with no install
@@ -34,10 +36,16 @@ import (
 //	R retire        the phase; MCP mediation ended
 //	C close         A once the owned ComfyUI stopped, U when unknown
 //	S agent stop    A requested, P person using it, U unavailable, T uncertain
+//	H person's stop the person's Stop in OA's Panel (the call's by_person mark): no
+//	                in-use refusal; A requested, U unavailable, T uncertain
 //	B <frame>       the node's page ARM acknowledgement; A or U
 //	Q               one frame: {"port", "output"} of the served ComfyUI, {} when none
+//	E ended         the adapter holds the final phase and answered every call
+//	                in flight: A once the host ends, U otherwise
 //
-// None carries an OA request, path, command or environment.
+// The phase itself is pushed: each change is one frame on the adapter's
+// graph pipe, {"type":"phase","phase":"<P's byte>","cause":"<F's cause code>"}
+// (pushPhases). None carries an OA request, path, command or environment.
 
 type uncertainOwnedExit struct{ error }
 
@@ -57,6 +65,11 @@ type nativeStartup struct {
 	result     error
 	reopen     func(context.Context) error
 	agentStop  func() byte
+	personStop func() byte
+	// maintain answers the adapter's integration maintenance frame (M,
+	// integration_windows.go); nil answers each request unknown with the
+	// reason app:maintenance.
+	maintain   func([]byte) []byte
 	reopening  bool
 	reopenWork sync.WaitGroup
 	// events records lifecycle events in OA logging; nil writes standard error only.
@@ -66,6 +79,19 @@ type nativeStartup struct {
 	ended func()
 	// cause is the plain cause of a failed start, one line.
 	cause string
+	// changed holds one signal once the phase or cause moved; finished is
+	// set once the start returned and the phase is final.
+	changed  chan struct{}
+	finished bool
+	endOnce  sync.Once
+}
+
+// notify signals pushPhases; the caller holds mu.
+func (s *nativeStartup) notify() {
+	select {
+	case s.changed <- struct{}{}:
+	default:
+	}
 }
 
 // startingPhase is a phase in which ComfyUI does not serve yet and open
@@ -77,8 +103,9 @@ func startingPhase(state byte) bool { return strings.IndexByte("VDLKWY", state) 
 func (s *nativeStartup) setPhase(phase byte, force bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if startingPhase(s.state) || force && (s.state == 'R' || s.state == 'B') {
+	if (startingPhase(s.state) || force && (s.state == 'R' || s.state == 'B')) && s.state != phase {
 		s.state = phase
+		s.notify()
 	}
 }
 
@@ -90,6 +117,7 @@ func (s *nativeStartup) setCause(cause string) {
 		cause = cause[:512]
 	}
 	s.cause = cause
+	s.notify()
 }
 
 // browserFailed records that ComfyUI runs while its browser page did not
@@ -99,6 +127,7 @@ func (s *nativeStartup) browserFailed() {
 	defer s.mu.Unlock()
 	if s.state == 'R' {
 		s.state = 'B'
+		s.notify()
 	}
 }
 
@@ -110,14 +139,16 @@ func (s *nativeStartup) desktopIdle(idle bool) {
 	switch {
 	case idle && s.state == 'V':
 		s.state = 'D'
+		s.notify()
 	case !idle && s.state == 'D':
 		s.state = 'V'
+		s.notify()
 	}
 }
 
 func newNativeStartup(start func(context.Context, func()) error) *nativeStartup {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &nativeStartup{state: 'I', ctx: ctx, cancel: cancel, start: start}
+	return &nativeStartup{state: 'I', ctx: ctx, cancel: cancel, start: start, changed: make(chan struct{}, 1)}
 }
 
 func (s *nativeStartup) open() byte {
@@ -147,6 +178,7 @@ func (s *nativeStartup) open() byte {
 					if err != nil {
 						s.state = 'B'
 					}
+					s.notify()
 				}
 				s.mu.Unlock()
 				if running && err != nil {
@@ -157,9 +189,10 @@ func (s *nativeStartup) open() byte {
 		return 'A'
 	} // One retained backend, with separately coalesced browser-open requests.
 	s.state, s.done = 'V', make(chan struct{})
+	s.notify()
 	go func() {
 		defer close(s.done)
-		err := s.start(s.ctx, func() { s.mu.Lock(); s.state = 'R'; s.mu.Unlock() })
+		err := s.start(s.ctx, func() { s.mu.Lock(); s.state = 'R'; s.notify(); s.mu.Unlock() })
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.result = err
@@ -173,14 +206,62 @@ func (s *nativeStartup) open() byte {
 		} else {
 			s.state = 'E'
 		}
-		if (s.state == 'F' || s.state == 'E') && s.ended != nil && !s.retired && s.ctx.Err() == nil {
-			go s.ended()
-		}
+		s.finished = true
+		s.notify()
 	}()
 	return 'A' // Delivered, never a claim that verification or startup finished.
 }
 
 func (s *nativeStartup) status() byte { s.mu.Lock(); defer s.mu.Unlock(); return s.state }
+
+// pushPhases writes each phase change to the adapter as one frame through
+// write, the current phase first, until ctx ends. Once the start finished it
+// writes the final phase, and end ends the adapter's graph reader.
+func (s *nativeStartup) pushPhases(ctx context.Context, write func([]byte) error, end func()) {
+	last, lastCause := byte(0), ""
+	for {
+		s.mu.Lock()
+		state, cause, final := s.state, "", s.finished
+		if state == 'F' {
+			cause = s.cause
+		}
+		s.mu.Unlock()
+		if state != last || cause != lastCause {
+			raw, err := json.Marshal(struct {
+				Type  string `json:"type"`
+				Phase string `json:"phase"`
+				Cause string `json:"cause"`
+			}{"phase", string(state), cause})
+			if err != nil || write(raw) != nil {
+				return
+			}
+			last, lastCause = state, cause
+		}
+		if final {
+			end()
+			return
+		}
+		select {
+		case <-s.changed:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// adapterEnded answers the adapter's E. A start that failed or exited on its
+// own while the host still mediates ends the host once the adapter holds that
+// phase and answered every call, and the next open starts afresh.
+func (s *nativeStartup) adapterEnded() byte {
+	s.mu.Lock()
+	ends := s.finished && (s.state == 'F' || s.state == 'E') && s.ended != nil && !s.retired && s.ctx.Err() == nil
+	s.mu.Unlock()
+	if !ends {
+		return 'U'
+	}
+	s.endOnce.Do(func() { go s.ended() })
+	return 'A'
+}
 func (s *nativeStartup) close() {
 	s.cancel()
 	s.mu.Lock()
@@ -234,6 +315,9 @@ func nativeControlWithArm(in io.Reader, out io.Writer, startup *nativeStartup, r
 // attachmentLimit bounds the Q answer frame.
 const attachmentLimit = 4096
 
+// maintenanceRequestLimit bounds the M request frame.
+const maintenanceRequestLimit = 8192
+
 // nativeControlWith answers the adapter's control requests. attachment
 // gives the Q answer: the served ComfyUI's port and output folder as JSON,
 // {} when none. browserPage gives the G answer: 'A' when it opened the graph
@@ -284,6 +368,19 @@ func nativeControlWith(in io.Reader, out io.Writer, startup *nativeStartup, reti
 				return err
 			}
 			continue
+		case 'M':
+			raw, err := listen.ReadFrameFrom(in, maintenanceRequestLimit)
+			if err != nil {
+				return err
+			}
+			answer := []byte(`{"outcome":"unknown","reason":"app:maintenance","hosts":[],"facts":[]}`)
+			if startup.maintain != nil {
+				answer = startup.maintain(raw)
+			}
+			if err := listen.WriteFrameTo(out, answer, maintenanceAnswerLimit); err != nil {
+				return err
+			}
+			continue
 		case 'G':
 			response = 'N'
 			if browserPage != nil {
@@ -294,8 +391,15 @@ func nativeControlWith(in io.Reader, out io.Writer, startup *nativeStartup, reti
 			if startup.agentStop != nil {
 				response = startup.agentStop()
 			}
+		case 'H':
+			response = 'U'
+			if startup.personStop != nil {
+				response = startup.personStop()
+			}
 		case 'O':
 			response = startup.open()
+		case 'E':
+			response = startup.adapterEnded()
 		case 'P':
 			response = startup.status()
 		case 'R':
@@ -358,7 +462,7 @@ func announceNative(ctx context.Context) (*nativePresence, error) {
 }
 
 func beginNativePresence(ctx context.Context, p *nativePresence) (*nativePresence, error) {
-	key, err := applications.NewRequestKey()
+	key, err := applications.NewIdempotencyKey()
 	if err != nil {
 		return nil, err
 	}
@@ -409,7 +513,7 @@ func (p *nativePresence) keep(ctx context.Context, every time.Duration, lapse fu
 // renew reports whether the lease is current and, when it is not, whether the
 // runtime answered with a refusal rather than failing to answer.
 func (p *nativePresence) renew(ctx context.Context) (current, refused bool) {
-	key, err := applications.NewRequestKey()
+	key, err := applications.NewIdempotencyKey()
 	if err != nil {
 		return false, false
 	}
@@ -534,20 +638,20 @@ type nativeEvents struct {
 
 func newNativeEvents() *nativeEvents {
 	var mu sync.Mutex
-	var sink interface {
-		LogContext(context.Context, int64, string, map[string]string) error
-	}
+	var sink *logwire.SinkClient
 	return &nativeEvents{stderr: os.Stderr, write: func(ctx context.Context, level int64, message string, attrs map[string]string) error {
 		mu.Lock()
 		defer mu.Unlock()
 		if sink == nil {
-			client, err := facade.Discover().ResolveLog(ctx, facade.Requirements{Scope: facade.ScopeLocal})
+			client, err := facade.Discover().ResolveLoggingSink(ctx, facade.Requirements{Scope: facade.ScopeLocal})
 			if err != nil {
 				return err
 			}
 			sink = client
 		}
-		if err := sink.LogContext(ctx, level, message, attrs); err != nil {
+		record := logwire.Record{Schema: 1, Time: logwire.FormatTimestamp(time.Now()), Level: level, Msg: message, Attrs: attrs,
+			Identity: []logwire.Attestation{{By: "self", UID: -1, GID: -1, PID: -1}}}
+		if err := sink.WithContext(ctx).Write(record); err != nil {
 			sink = nil
 			return err
 		}

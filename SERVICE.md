@@ -10,7 +10,7 @@ service SDK or the native library.
 
 Runtime selection is the SDK default: `Machine()` verifies the installed runtime
 (the MSI product record on Windows, the `abstraction-runtime.service` user unit
-on Linux), and retained requests restore through `Jobs.restore_installed`. The
+on Linux), and retained requests restore through `restore_jobs(machine, ...)`. The
 Windows MSI check runs regardless of `ABSTRACTION_RUNTIME_ENDPOINT`: a runtime
 with no MSI product registered under the OA upgrade code, such as an isolated
 or development runtime, resolves `runtime_unavailable` even when the endpoint
@@ -493,6 +493,41 @@ beginning `SNAPSHOTS NOT ADOPTED (<code>)`: `invalid_configuration`,
 the service has no snapshot unit, so completion, cancellation and inventory are
 per file, and the caller record is what groups them. Gated repositories need
 credentials, which the portable request excludes.
+
+## Workflow model sets
+
+`POST /openabstractions/models/download-set` takes `{"models": [...]}`, 1 to
+32 entries in the missing-model dialog's shape, under the same URL, folder and
+same-origin rules as `POST /openabstractions/models/download`. The native
+host's `workflow.download_models` uses it for a workflow that lacks two or more
+models, and uses the single-model route for one model or when this route is
+missing. `service.deliver_set` delivers the set:
+
+- A model already present is kept, and OA content storage may supply a model
+  first, as `deliver` does.
+- The rest are one set of download jobs submitted through `SubmitSet` as one
+  group, whose first job is the parent of the others (abstraction-job JOB-Y2,
+  JOB-Y5, JOB-Y9). OA shows no job of the set complete until every one is.
+  Cancelling any job of the set ends all of them.
+- Each model keeps `deliver`'s caller record beside it. The record also names
+  the set's keys and files in order, so a later call replays the same set, and
+  a later `deliver` of one model resumes its job.
+- Every model is copied to a staged file, and the staged files are published
+  into ComfyUI's folders together once every copy is verified.
+- A retained set whose every job ended failed or cancelled is asked for again
+  under new keys when the workflow's models are asked for again.
+- When OA definitely refuses the group, as a runtime without `SubmitSet` does,
+  the jobs are submitted one by one and a warning says so. An uncertain answer
+  is asked once more with the same members, and then the call fails with the
+  records kept.
+
+`GET /openabstractions/models/download/<id>` answers the set's state with its
+combined `bytes_done` and `bytes_total` from `Tree` and one row per model.
+`POST /openabstractions/models/download/<id>/cancel` cancels the group's first
+job, which ends the set, or each job of a set OA took one by one. A set whose
+jobs are not admitted yet is cancelled once they are, and a set whose wait
+ended is cancelled while OA still downloads it. The native host's
+`WorkflowCommands.cancel(job)` calls it for a `workflow.download_models` job.
 
 ## Service path
 

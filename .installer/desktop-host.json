@@ -11,7 +11,7 @@
   },
   "source_policy": {
     "bytes": 6562,
-    "sha256": "b55f67e25a2badaf696e4853e5c37bc7f67cc5a3724f99fbc2021c0d73f1c7b2"
+    "sha256": "e44344189bb89aeb75305480efff895eb6a8affd425e17a2edb0be37f07eaca7"
   },
   "signing_policy": {
     "sha256": "8d1b1eea8a7df66eb1132e6e4e56b83e490ee6e3674864afffd22f4e657a43b1",
@@ -19,8 +19,8 @@
   },
   "build_inputs": {
     "backend": {
-      "bytes": 1358818,
-      "sha256": "5bfc69d20471d8ebefd3370ddad43fe34e145a0ce0c4b4b2687e8048fd8d6667"
+      "bytes": 966254,
+      "sha256": "d640abaa49c0140d5222cae625389adc1645d55cb80d73188ad7e4c9d82d53b1"
     }
   }
 }

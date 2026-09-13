@@ -1,0 +1,90 @@
+name: Adopter release finish
+run-name: adopter finish v${{ inputs.version }} from redist run ${{ inputs.signing_run }}
+
+# Binds the launcher redist's app-signing workflow signed to the exact unsigned
+# candidate this repository built. No signing secret is used here.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact adopter release version
+        required: true
+        type: string
+      candidate_run:
+        description: Successful adopter-candidate.yml run ID
+        required: true
+        type: string
+      candidate_artifact:
+        description: Unsigned candidate artifact ID from that run
+        required: true
+        type: string
+      candidate_digest:
+        description: SHA-256 of the unsigned candidate artifact ZIP
+        required: true
+        type: string
+      signing_run:
+        description: Successful openabstractions/redist app-signing run that signed the launcher
+        required: true
+        type: string
+      signing_artifact:
+        description: Signed artifact ID from that run
+        required: true
+        type: string
+      signing_digest:
+        description: SHA-256 of the signed artifact ZIP
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  finish:
+    if: github.ref == 'refs/heads/main' && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.12'
+      - name: Receive the exact unsigned candidate of this commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          RUN: ${{ inputs.candidate_run }}
+          ARTIFACT: ${{ inputs.candidate_artifact }}
+          DIGEST: ${{ inputs.candidate_digest }}
+        run: |
+          python .installer/app_signing.py admit --repository "$GITHUB_REPOSITORY" --run "$RUN" --artifact "$ARTIFACT" \
+            --digest "$DIGEST" --version "$VERSION" --redist-sha "$GITHUB_SHA" > admission.json
+          python -c "import json,os,sys;a=json.load(open('admission.json'));sys.exit(a['source']!=os.environ['GITHUB_SHA'])"
+          python .installer/app_signing.py receive --repository "$GITHUB_REPOSITORY" --artifact "$ARTIFACT" \
+            --digest "$DIGEST" --out candidate
+      - name: Bind redist's signed launcher
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.signing_run }}
+          ARTIFACT: ${{ inputs.signing_artifact }}
+          DIGEST: ${{ inputs.signing_digest }}
+        run: |
+          python .installer/bootstrap/candidate.py finish --signing-run "$RUN" --signing-artifact "$ARTIFACT" \
+            --signing-digest "$DIGEST" --out candidate
+      - name: Check both signatures on this runner
+        shell: pwsh
+        run: |
+          foreach ($file in Get-ChildItem candidate -Include *.msi, *.exe -Recurse) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            if ($signature.Status -ne 'Valid') { throw "$($file.Name) signature is $($signature.Status)" }
+          }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: adopter-signed-${{ inputs.version }}-${{ github.run_attempt }}
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 30

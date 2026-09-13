@@ -1,0 +1,10 @@
+> Repositories whose unsigned installer builds redist's app-signing workflow signs
+> (owner policy 2026-12-02). workflow is the producer path; owner the only login
+> that may start the producer run. Adopters join when their producer splits signing out.
+repository	kind	workflow	engine	owner
+openabstractions/abstraction-provider-lemonade	engine	.github/workflows/engine-installer.yml	lemonade	ReinisLusis
+openabstractions/abstraction-provider-pytorch	engine	.github/workflows/engine-installer.yml	pytorch	ReinisLusis
+openabstractions/adopter-comfyui	adopter	.github/workflows/adopter-msi.yml	-	ReinisLusis
+openabstractions/adopter-comfyui	adopter	.github/workflows/adopter-candidate.yml	-	ReinisLusis
+openabstractions/adopter-opencode	adopter	.github/workflows/adopter-msi.yml	-	ReinisLusis
+openabstractions/adopter-opencode	adopter	.github/workflows/adopter-candidate.yml	-	ReinisLusis

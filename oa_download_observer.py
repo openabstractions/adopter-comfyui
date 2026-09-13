@@ -129,7 +129,7 @@ def observe_download(request):
         try:
             if binding is None:
                 from abstraction.facade import Scope
-                binding = (_machine_factory or _default_machine)(deadline).resolve_jobs(scope=Scope.LOCAL)
+                binding = (_machine_factory or _default_machine)(deadline).resolve_job_acceptance(scope=Scope.LOCAL)
             observed = binding.observe_work(identity)
             if observed.outcome == "observed":
                 snapshot = _snapshot_json(observed.snapshot)

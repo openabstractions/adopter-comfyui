@@ -43,12 +43,23 @@ sessionStorage.setItem('oa.comfy.native.graph.v1',JSON.stringify(v));location.re
 </script><body>Opening ComfyUI…</body>"""
 
 
-# The server event that wakes the extension in ComfyUI Desktop's window while
-# a Desktop arm is live; it carries no payload.
+# The server event that wakes the extension in ComfyUI Desktop's window once
+# a Desktop arm arrives; it carries no payload.
 DESKTOP_WAKE = "oa-appmodel-arm"
-DESKTOP_WAKE_EVERY = 2.0
+# The connector's keyed stop messages and their AgentStop forms.
+STOP_FORMS = {"agent_stop": "agent", "person_stop": "person"}
 DESKTOP_PATH_LIMIT = 32767
 LOG = logging.getLogger("openabstractions")
+
+# The failures that end a graph channel in the ordinary way: the connector
+# closed the pipe, a frame broke its bound or its JSON, or the native side
+# closed. Any other exception is a defect and is logged with its stack.
+CHANNEL_ENDED = (OSError, ValueError, ConnectionError, EOFError)
+
+
+def _channel_failed(part):
+    """Log the exception being handled as a defect in one part of a graph channel."""
+    LOG.exception("[openabstractions] graph channel %s failed", part)
 
 # The page's origin: this ComfyUI's loopback listener, on the port the
 # connector proved it holds.
@@ -669,9 +680,72 @@ def install_routes(instance, bridge, web=None, WSMsgType=None):
 
 CHANNEL = re.compile(r"\\\\\.\\pipe\\openabstractions-comfyui-graph-[A-Za-z0-9_-]{32}\Z")
 CHANNEL_FILE_LIMIT = 4096
-CHANNEL_POLL = 0.5
-# After a channel ends, the same pipe is tried again only after this pause.
-CHANNEL_RETRY = 5.0
+
+
+class FolderChanges:
+    """The folder's Windows change notification: wait() returns True once a
+    file in it was created, renamed, removed or written since the last wait,
+    or kick() was called, and False once close() was called. The node reads
+    the connector's name file again on each change (watch_channel)."""
+
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE = 0x1, 0x10
+    INFINITE, WAIT_OBJECT_0 = 0xFFFFFFFF, 0
+
+    def __init__(self, folder):
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.FindFirstChangeNotificationW.argtypes = [wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD]
+        kernel.FindFirstChangeNotificationW.restype = wintypes.HANDLE
+        kernel.FindNextChangeNotification.argtypes = [wintypes.HANDLE]
+        kernel.FindCloseChangeNotification.argtypes = [wintypes.HANDLE]
+        kernel.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel.CreateEventW.restype = wintypes.HANDLE
+        kernel.SetEvent.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.WaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE), wintypes.BOOL, wintypes.DWORD]
+        kernel.WaitForMultipleObjects.restype = wintypes.DWORD
+        self._kernel, self._ctypes, self._wintypes = kernel, ctypes, wintypes
+        os.makedirs(folder, exist_ok=True)
+        self._stop = kernel.CreateEventW(None, True, False, None)
+        self._kick = kernel.CreateEventW(None, False, False, None)
+        if not self._stop or not self._kick:
+            raise ctypes.WinError(ctypes.get_last_error())
+        self._handle = kernel.FindFirstChangeNotificationW(
+            folder, False, self.FILE_NOTIFY_CHANGE_FILE_NAME | self.FILE_NOTIFY_CHANGE_LAST_WRITE)
+        if self._handle in (None, wintypes.HANDLE(-1).value):
+            error = ctypes.get_last_error()
+            kernel.CloseHandle(self._stop)
+            kernel.CloseHandle(self._kick)
+            raise ctypes.WinError(error)
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def wait(self):
+        handles = (self._wintypes.HANDLE * 3)(self._handle, self._kick, self._stop)
+        signalled = self._kernel.WaitForMultipleObjects(3, handles, False, self.INFINITE)
+        with self._lock:
+            if self._closed or signalled not in (self.WAIT_OBJECT_0, self.WAIT_OBJECT_0 + 1):
+                return False
+            return signalled != self.WAIT_OBJECT_0 or bool(self._kernel.FindNextChangeNotification(self._handle))
+
+    def kick(self):
+        """Wake one wait, as a change does."""
+        self._kernel.SetEvent(self._kick)
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._kernel.SetEvent(self._stop)
+
+
+def _said(log, said, key, message, *args):
+    """Log one warning per distinct key; said keeps the last key."""
+    if said.get("last") != key:
+        said["last"] = key
+        log.warning(message, *args)
 
 
 def channel_folder(environ=None):
@@ -682,12 +756,31 @@ def channel_folder(environ=None):
     return os.path.join(local, "OpenAbstractions", "ComfyUI")
 
 
+def read_shared(path, limit):
+    """Up to limit bytes of path. On Windows the file is opened sharing read,
+    write and delete: the connector's atomic replace (abstraction-cas) still
+    holds the renamed file with delete access when its change wakes the node,
+    and a read that refused to share would miss that change."""
+    if os.name != "nt":
+        with open(path, "rb") as stream:
+            return stream.read(limit)
+    import _winapi
+    import msvcrt
+    handle = _winapi.CreateFile(path, _winapi.GENERIC_READ, 0x7, _winapi.NULL, _winapi.OPEN_EXISTING, 0, _winapi.NULL)
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        _winapi.CloseHandle(handle)
+        raise
+    with os.fdopen(descriptor, "rb") as stream:
+        return stream.read(limit)
+
+
 def announced(folder, pid=None):
     """The graph channel's pipe the connector named for process pid, or None."""
     pid = os.getpid() if pid is None else pid
     try:
-        with open(os.path.join(folder, "channel-%d.json" % pid), "rb") as stream:
-            raw = stream.read(CHANNEL_FILE_LIMIT + 1)
+        raw = read_shared(os.path.join(folder, "channel-%d.json" % pid), CHANNEL_FILE_LIMIT + 1)
         value = decode(raw) if len(raw) <= CHANNEL_FILE_LIMIT else None
     except (OSError, ValueError):
         return None
@@ -786,7 +879,13 @@ def serve_channel(channel, holder, loop, read_frame, write_frame, wake=None, pro
         except queue.Full:
             raise ConnectionError("native output unavailable") from None
     bridge = Bridge(send, wake=wake, processes=processes)
+    # frames counts the connector's frames this channel carried; why is the
+    # first cause of its end, logged by watch_channel.
+    bridge.frames, bridge.why = 0, None
     ended = threading.Event()
+    def cause(text):
+        if bridge.why is None:
+            bridge.why = text
     def retire_native():
         bridge.alive = False
         if bridge.socket:
@@ -817,8 +916,11 @@ def serve_channel(channel, holder, loop, read_frame, write_frame, wake=None, pro
                 except queue.Empty:
                     continue
                 write_frame(channel.write, raw, MAX_FRAME)
-        except Exception:
-            pass
+        except CHANNEL_ENDED as error:
+            cause("writing failed: %r" % (error,))
+        except Exception as error:
+            cause("the writer failed: %r" % (error,))
+            _channel_failed("writer")
         end()
     def dispatcher():
         # Requests run one at a time, as the adapter sends them; an ARM never
@@ -829,13 +931,22 @@ def serve_channel(channel, holder, loop, read_frame, write_frame, wake=None, pro
                 if value is None:
                     break
                 asyncio.run_coroutine_threadsafe(dispatch(value), loop).result()
-        except Exception:
-            pass
+        except CHANNEL_ENDED as error:
+            cause("a request failed: %r" % (error,))
+        except Exception as error:
+            cause("the dispatcher failed: %r" % (error,))
+            _channel_failed("dispatcher")
         end()
     async def dispatch(value):
-        if (agent_stop is not None and _closed(value, ("type", "id", "key"))
-                and value["type"] == "agent_stop" and _id(value["id"])):
-            outcome = agent_stop.request(value["key"], lambda: bridge.alive, lambda: bool(bridge.socket))
+        # The connector's stops: {"type":"agent_stop"|"person_stop","id","key"}
+        # and {"type":"takeover","id"}; each answers agent_stop_result.
+        form = None
+        if _closed(value, ("type", "id", "key")) and isinstance(value["type"], str) and value["type"] in STOP_FORMS:
+            form, key = STOP_FORMS[value["type"]], value["key"]
+        elif _closed(value, ("type", "id")) and value["type"] == "takeover":
+            form, key = "takeover", None
+        if agent_stop is not None and form is not None and _id(value["id"]):
+            outcome = agent_stop.request(key, lambda: bridge.alive, lambda: bool(bridge.socket), form)
             send({"type": "agent_stop_result", "id": value["id"], "outcome": outcome})
             return
         await bridge.request(value)
@@ -847,38 +958,64 @@ def serve_channel(channel, holder, loop, read_frame, write_frame, wake=None, pro
         while not ended.is_set():
             raw = read_frame(channel.read, MAX_FRAME)
             if raw is None:
+                cause("the connector ended it")
                 break
+            bridge.frames += 1
             value = decode(raw)
             if value.get("type") == "arm":
                 bridge.arm(value)
             else:
                 requests.put_nowait(value)
-    except Exception:
-        pass
+    except CHANNEL_ENDED as error:
+        cause("reading failed: %r" % (error,))
+    except queue.Full:
+        cause("the connector sent a request past the two in flight")
+        LOG.warning("[openabstractions] graph channel ended: the connector sent a request past the two in flight")
+    except Exception as error:
+        cause("the reader failed: %r" % (error,))
+        _channel_failed("reader")
     end()
     for thread in threads:
         thread.join()
     return bridge
 
 
-def watch_channel(folder, holder, loop, read_frame, write_frame, connect=PipeChannel, clock=time.monotonic,
-                  sleep=time.sleep, stop=None, wake=None, processes=None, agent_stop=None):
-    """Connect each graph channel the connector names for this process."""
-    last, ended_at = None, None
-    while stop is None or not stop.is_set():
+def watch_channel(folder, holder, loop, read_frame, write_frame, connect=PipeChannel, changes=None,
+                  wake=None, processes=None, agent_stop=None, log=LOG):
+    """Connect each graph channel the connector names for this process.
+
+    The name file is read again on each change of its folder (changes, a
+    FolderChanges). A channel that carried frames and ended is connected
+    again at once, since the connector keeps listening on its pipe; any
+    other end, and a pipe that could not be connected, wait for the next
+    change of the folder. Each failure is logged once with its cause.
+    Returns once changes is closed."""
+    changes = FolderChanges(folder) if changes is None else changes
+    last, again, said = None, False, {}
+    while True:
         name = announced(folder)
-        if name is not None and (name != last or clock() - ended_at >= CHANNEL_RETRY):
+        if name is not None and (name != last or again):
+            last, again = name, False
             try:
                 channel = connect(name)
-            except OSError:
-                channel = None
+            except OSError as error:
+                _said(log, said, ("connect", name, getattr(error, "winerror", None) or error.errno),
+                      "[openabstractions] ComfyUI could not connect the connector's graph channel: %s", error)
+                # The next change of the folder tries this pipe again.
+                channel, last = None, None
             if channel is not None:
+                said.clear()
                 try:
-                    serve_channel(channel, holder, loop, read_frame, write_frame, wake, processes, agent_stop)
-                except Exception:  # a failed channel leaves the next one possible
+                    served = serve_channel(channel, holder, loop, read_frame, write_frame, wake, processes, agent_stop)
+                    why, again = served.why or "it ended", served.frames > 0
+                except Exception as error:  # a failed channel leaves the next one possible
                     channel.close()
-                last, ended_at = name, clock()
-        sleep(CHANNEL_POLL)
+                    why = "the node failed: %r" % (error,)
+                log.info("[openabstractions] ComfyUI's graph channel ended: %s", why)
+                if again:
+                    continue
+        if not changes.wait():
+            return
 
 
 _installed = None
@@ -907,20 +1044,25 @@ def install(environ=None):
     install_routes(instance, lambda: holder["bridge"], web, WSMsgType)
 
     def wake(live):
-        # ComfyUI Desktop's window may still be loading when the arm arrives;
-        # the event repeats while the arm is live.
-        def run():
-            while live():
-                instance.send_sync(DESKTOP_WAKE, None)
-                time.sleep(DESKTOP_WAKE_EVERY)
-        threading.Thread(target=run, name="openabstractions-desktop-wake", daemon=True).start()
+        # A loaded Desktop window answers this event. A window still loading
+        # when the arm arrives asks for its bootstrap once its extension sets
+        # up (node/web/oa_appmodel.js).
+        if live():
+            instance.send_sync(DESKTOP_WAKE, None)
     try:
         processes = WindowsProcesses()
     except (OSError, AttributeError) as error:
         LOG.warning("[openabstractions] Desktop window admission is unavailable: %s", error)
         processes = None
-    threading.Thread(target=watch_channel, name="openabstractions-graph-channel", daemon=True,
-                     args=(folder, holder, instance.loop, read_frame_from, write_frame_to),
-                     kwargs={"wake": wake, "processes": processes, "agent_stop": agent_stop}).start()
+    try:
+        changes = FolderChanges(folder)
+    except OSError as error:
+        LOG.warning("[openabstractions] the graph channel is unavailable: its folder cannot be watched: %s", error)
+        changes = None
+    if changes is not None:
+        threading.Thread(target=watch_channel, name="openabstractions-graph-channel", daemon=True,
+                         args=(folder, holder, instance.loop, read_frame_from, write_frame_to),
+                         kwargs={"changes": changes, "wake": wake, "processes": processes,
+                                 "agent_stop": agent_stop}).start()
     _installed = holder
     return True

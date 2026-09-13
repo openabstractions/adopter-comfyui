@@ -320,14 +320,22 @@ def backend_launcher_inputs(tools):
     return module,source,source_pin
 
 
-NATIVE_HOST_FILES=('main_windows.go','native_host_windows.go','native_resources_windows.go',
+LOCAL_HOST_REPORT_SOURCE='local_host_report.go'
+NATIVE_HOST_FILES=('main_windows.go','native_host_windows.go','native_resources_windows.go',LOCAL_HOST_REPORT_SOURCE,
                    'native_resources.rc','application-manifest.json')
+
+
+def private_installer_source():
+    workspace=HERE.parent.parent.parent
+    return HERE==workspace/'adopters/comfyui/installer' and (workspace/'CLAUDE.md').is_file()
 
 
 def native_host_source_inputs():
     """Exact selected native source; the archived Desktop path stays separate."""
     root=HERE/'backendlaunch'
     paths={name:root/name for name in NATIVE_HOST_FILES}
+    if private_installer_source():
+        paths[LOCAL_HOST_REPORT_SOURCE]=HERE.parent/'connector'/LOCAL_HOST_REPORT_SOURCE
     if any(path.is_symlink() or path.is_junction() or not path.is_file() for path in paths.values()):
         raise ValueError('native Comfy host source is unavailable')
     manifest=json.loads(paths['application-manifest.json'].read_bytes())
@@ -339,8 +347,7 @@ def native_host_source_inputs():
 
 def native_graph_source_inputs():
     """The selected wrapper source required by this native host's open path."""
-    private=HERE==HERE.parents[2]/'adopters/comfyui/installer' and (HERE.parents[2]/'CLAUDE.md').is_file()
-    node=HERE.parent/'node' if private else HERE/'node'
+    node=HERE.parent/'node' if private_installer_source() else HERE/'node'
     names=('oa_appmodel_bridge.py','web/oa_appmodel.js','web/oa_appmodel_graph.mjs')
     paths={name:node/name for name in names}
     if any(not path.is_file() or path.is_symlink() or path.is_junction() or path.stat().st_nlink!=1 or path.stat().st_size>4<<20 for path in paths.values()):

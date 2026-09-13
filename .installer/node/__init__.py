@@ -28,7 +28,7 @@ from . import oa_connect, oa_interpreter, oa_relay, oa_appmodel_bridge, oa_liste
 # WEB_DIRECTORY is the folder it serves under /extensions/<folder>/.
 NODE_CLASS_MAPPINGS = {}
 WEB_DIRECTORY = "./web"
-__all__ = ["NODE_CLASS_MAPPINGS", "WEB_DIRECTORY"]
+__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
 
 oa_relay.register()
 _clients = os.path.join(os.path.dirname(__file__), 'oa_client')
@@ -60,6 +60,13 @@ try:
     oa_model_files.install()
 except Exception as error:  # the extension never stops ComfyUI from starting
     logging.getLogger("openabstractions").warning("[openabstractions] model files: %s", error)
+# The adapter publishes the folders this ComfyUI reads model files from as its
+# model_folders entities; OpenAbstractions keeps a file in them.
+try:
+    from . import oa_model_files
+    oa_model_files.install_folders()
+except Exception as error:  # the extension never stops ComfyUI from starting
+    logging.getLogger("openabstractions").warning("[openabstractions] model folders: %s", error)
 # The connector holds card leases for the models ComfyUI loads, so ComfyUI and
 # OA's own engines take turns on the card (oa_lease.py, connector/card.go).
 try:
@@ -79,3 +86,4 @@ for _service in ('LOGGING', 'INVENTORY', 'SNAPSHOTS', 'DIAGNOSTICS', 'DOWNLOAD_O
     os.environ.setdefault('ABSTRACTION_COMFYUI_' + _service, 'service')
 from . import oa_nodes
 NODE_CLASS_MAPPINGS.update(oa_nodes.NODE_CLASS_MAPPINGS)
+NODE_DISPLAY_NAME_MAPPINGS = getattr(oa_nodes, "NODE_DISPLAY_NAME_MAPPINGS", {})

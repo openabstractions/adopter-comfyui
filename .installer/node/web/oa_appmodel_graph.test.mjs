@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { graphView, projectGraph, widgetKind, MAX_NODES, MAX_STRING } from "./oa_appmodel_graph.mjs";
+import { graphView, projectGraph, widgetKind, compatible, MAX_NODES, MAX_STRING } from "./oa_appmodel_graph.mjs";
 
 // Fakes of ComfyUI's extension surface (the app and api objects, the
 // LiteGraph root graph, node classes with their nodeData, widgets and the
@@ -22,8 +22,84 @@ const CLASSES = {
   KSampler: nodeClass("KSampler", { model: ["MODEL"], seed: ["INT", { min: 0, max: 2 ** 53 - 1, control_after_generate: true }],
     steps: ["INT", { min: 1, max: 10000 }], cfg: ["FLOAT", { min: 0, max: 100 }], sampler_name: [SAMPLERS],
     denoise: ["FLOAT", { min: 0, max: 1 }], enabled: ["BOOLEAN"] }),
-  SaveImage: nodeClass("SaveImage", { images: ["IMAGE"], filename_prefix: ["STRING"] })
+  SaveImage: nodeClass("SaveImage", { images: ["IMAGE"], filename_prefix: ["STRING"] }),
+  LoraLoader: nodeClass("LoraLoader", { model: ["MODEL"], clip: ["CLIP"], lora_name: [["detail.safetensors", "style.safetensors"]],
+    strength_model: ["FLOAT", { min: -100, max: 100 }] })
 };
+const OUTPUTS = { CheckpointLoaderSimple: ["MODEL", "CLIP", "VAE"], CLIPTextEncode: ["CONDITIONING"], KSampler: ["LATENT"],
+  SaveImage: [], LoraLoader: ["MODEL", "CLIP"] };
+
+// LiteGraph's link store on either shape: a Map on 1.58, an object before it.
+function linkStore(graph) { return graph._links ?? graph.links; }
+function storeLink(graph, link) { const links = linkStore(graph); if (links instanceof Map) links.set(link.id, link); else links[link.id] = link; }
+function takeLink(graph, id) {
+  const links = linkStore(graph), link = links instanceof Map ? links.get(id) : links[id];
+  if (links instanceof Map) links.delete(id); else delete links[id];
+  return link;
+}
+
+// LGraphNode's connect and disconnectInput, and LGraph's add and remove, as
+// LiteGraph applies them: connect replaces the input's link, remove drops the
+// node's links.
+const NODE_METHODS = {
+  connect(slot, target, targetSlot) {
+    const output = this.outputs?.[slot], input = target.inputs?.[targetSlot];
+    if (!output || !input || target === this) return null;
+    if (input.link != null) target.disconnectInput(targetSlot);
+    const graph = this.graph;
+    const link = { id: ++graph.lastLinkId, origin_id: this.id, origin_slot: slot, target_id: target.id, target_slot: targetSlot, type: output.type };
+    storeLink(graph, link);
+    input.link = link.id;
+    (output.links ??= []).push(link.id);
+    return link;
+  },
+  disconnectInput(slot) {
+    const input = this.inputs?.[slot];
+    if (input?.link == null) return false;
+    const link = takeLink(this.graph, input.link);
+    input.link = null;
+    const output = link ? this.graph.getNodeById(link.origin_id)?.outputs?.[link.origin_slot] : null;
+    if (output?.links) output.links = output.links.filter(id => id !== link.id);
+    return true;
+  }
+};
+const GRAPH_METHODS = {
+  add(node) { node.id = ++this.lastNodeId; node.graph = this; this._nodes.push(node); },
+  remove(node) {
+    for (const [slot, input] of (node.inputs ?? []).entries()) if (input.link != null) node.disconnectInput(slot);
+    for (const output of node.outputs ?? []) for (const id of [...(output.links ?? [])]) {
+      const links = linkStore(this), link = links instanceof Map ? links.get(id) : links[id];
+      if (link) this.getNodeById(link.target_id)?.disconnectInput(link.target_slot);
+    }
+    this._nodes.splice(this._nodes.indexOf(node), 1);
+    node.graph = null;
+  }
+};
+
+// LiteGraph.createNode for the classes above: slots and widgets from the
+// class's nodeData, the way ComfyUI's registered node types build them.
+function liteGraph(shape, store) {
+  const widgetOf = (name, spec) => {
+    if (Array.isArray(spec[0])) return { name, type: "combo", value: spec[0][0], options: { values: spec[0] } };
+    if (spec[0] === "INT") return { name, type: "number", value: 0, options: { ...spec[1], step: 10, step2: 1, precision: 0 } };
+    if (spec[0] === "FLOAT") return { name, type: "number", value: 1, options: { ...spec[1], step: 1, step2: 0.1, precision: 2 } };
+    if (spec[0] === "STRING") return { name, type: "text", value: "" };
+    if (spec[0] === "BOOLEAN") return { name, type: "toggle", value: false };
+    return null;
+  };
+  return { registered_node_types: { ...CLASSES },
+    createNode(type) {
+      if (!CLASSES[type]) return null;
+      const inputs = [], widgets = [];
+      for (const [name, spec] of Object.entries(CLASSES[type].nodeData.input.required)) {
+        const widget = widgetOf(name, spec);
+        if (widget) widgets.push(widget); else inputs.push({ name, type: spec[0], link: null });
+      }
+      const node = makeNode(shape, store, undefined, type, type, widgets, inputs, OUTPUTS[type].map(name => ({ name, type: name, links: [] })));
+      node.size = [120, 80];
+      return node;
+    } };
+}
 
 function makeWidget(shape, store, spec) {
   const callback = function (value) { if (typeof value === "number" && spec.type === "number" && spec.options?.precision === 0) this.value = Math.round(value); };
@@ -37,11 +113,11 @@ function makeWidget(shape, store, spec) {
 function makeNode(shape, store, id, type, title, widgets, inputs = [], outputs = []) {
   const node = new CLASSES[type]();
   Object.assign(node, { id, type, comfyClass: type, title, mode: 0, pos: [id * 100, 0], size: [80, 60],
-    inputs, outputs, widgets: widgets.map(spec => makeWidget(shape, store, spec)) });
+    inputs, outputs, widgets: widgets.map(spec => makeWidget(shape, store, spec)), ...NODE_METHODS });
   return node;
 }
 
-function fixture(shape = "1.55", { autoQueue = false, queueStore = true } = {}) {
+function fixture(shape = "1.55", { autoQueue = false, queueStore = true, lite = true } = {}) {
   const store = new Map();
   let commits = 0, changes = 0, centered = 0;
   const nodes = [
@@ -78,6 +154,7 @@ function fixture(shape = "1.55", { autoQueue = false, queueStore = true } = {}) 
     : { _nodes: nodes, links: Object.fromEntries(linkRows.map(l => [l.id, l])), _groups: groups,
         getNodeById(id) { return this._nodes.find(n => n.id === id); },
         ...(shape === "bare" ? { beforeChange() { changes++; }, afterChange() { changes++; } } : {}) };
+  Object.assign(graph, GRAPH_METHODS, { lastNodeId: 9, lastLinkId: 12 });
   for (const node of nodes) node.graph = graph;
   const active = { changeTracker: { beforeChange() {}, afterChange() { commits++; } } };
   const canvas = { graph, centerOnNode() { centered++; } };
@@ -97,7 +174,7 @@ function fixture(shape = "1.55", { autoQueue = false, queueStore = true } = {}) 
     else Object.defineProperties(app, { rootGraph: { get: () => graph }, graph: { get: () => graph } });
   }
   let queue = shape === "bare" || !queueStore ? null : { mode: "disabled" };
-  const model = graphView(app, { queueState: () => queue, api });
+  const model = graphView(app, { queueState: () => queue, api, LiteGraph: lite ? liteGraph(shape, store) : undefined });
   const state = model.loaded("workflow0000000001");
   const request = (operation, args, sequence = state.sequence) => ({ operation, epoch: state.epoch, sequence, arguments: args });
   return { app, api, graph, nodes, model, state, request, queued, queue: value => { queue = value; },
@@ -154,13 +231,73 @@ for (const shape of SHAPES) {
       [{ op: "set_widget", node: "3", widget: "enabled", value: "yes" }, /true or false/],
       [{ op: "set_widget", node: "8", widget: "steps", value: 3 }, /node "8" is not on the canvas/],
       [{ op: "set_mode", node: "3", mode: "never" }, /always, bypass or mute/],
-      [{ op: "add_node", node: "3" }, /not set_widget or set_mode/]]) {
+      [{ op: "add_node", node: "3" }, /add_node takes type/],
+      [{ op: "rename_node", node: "3" }, /not set_widget, set_mode, add_node, remove_node, connect or disconnect/]]) {
       const result = f.model.execute(f.request("edit", { ops: [{ op: "set_widget", node: "3", widget: "steps", value: 25 }, op] }));
       assert.equal(result.outcome, "invalid");
       assert.match(result.answer.reason, reason);
       assert.match(result.answer.reason, /^ops\[1\]/);
     }
     assert.equal(f.node(3).widgets.find(w => w.name === "steps").value, 20);
+    assert.equal(f.model.capture().sequence, 0);
+  });
+
+  test(`${shape}: an edit adds a node, then one edit wires it in, unlinks a widget and removes a node as one undo step`, () => {
+    const f = fixture(shape);
+    const added = f.model.execute(f.request("edit", { ops: [{ op: "add_node", type: "LoraLoader" }] }));
+    assert.equal(added.outcome, "applied");
+    assert.deepEqual(added.answer, { applied: 1, added: ["10"] });
+    const lora = added.projection.graph.nodes.find(n => n.id === "10");
+    assert.deepEqual([lora.type, lora.mode, lora.inputs, lora.outputs.map(o => o.type)],
+      ["LoraLoader", "always", [{ name: "model", type: "MODEL" }, { name: "clip", type: "CLIP" }], ["MODEL", "CLIP"]]);
+    assert.deepEqual(lora.widgets.map(w => [w.name, w.type]), [["lora_name", "combo"], ["strength_model", "float"]]);
+    assert.deepEqual(Array.from(f.node(10).pos), [1040, 0], "new nodes go right of the canvas");
+    const wired = f.model.execute(f.request("edit", { ops: [
+      { op: "connect", from: "4", from_slot: 0, to: "10", to_slot: 0 },
+      { op: "connect", from: "4", from_slot: 1, to: "10", to_slot: 1 },
+      { op: "connect", from: "10", from_slot: 0, to: "3", to_slot: 0 },
+      { op: "connect", from: "10", from_slot: 1, to: "6", to_slot: 0 },
+      { op: "disconnect", from: "6", from_slot: 0, to: "3", to_slot: 1 },
+      { op: "remove_node", node: "9" }] }, added.projection.sequence));
+    assert.equal(wired.outcome, "applied", wired.answer?.reason);
+    assert.deepEqual(wired.answer, { applied: 6 });
+    assert.deepEqual(wired.projection.graph.links, [{ from: "10", from_slot: 0, to: "3", to_slot: 0 },
+      { from: "10", from_slot: 1, to: "6", to_slot: 0 }, { from: "4", from_slot: 0, to: "10", to_slot: 0 },
+      { from: "4", from_slot: 1, to: "10", to_slot: 1 }]);
+    assert.deepEqual(wired.projection.graph.nodes.map(n => n.id), ["3", "4", "6", "10"]);
+    assert.equal(widget(wired.projection, "3", "denoise").linked, undefined, "the widget is its own again");
+    if (shape === "bare") assert.equal(f.changes(), 4); else assert.equal(f.commits(), 2);
+    // A link already there stays as it is.
+    const again = f.model.execute(f.request("edit", { ops: [{ op: "connect", from: "10", from_slot: 0, to: "3", to_slot: 0 }] },
+      wired.projection.sequence));
+    assert.equal(again.outcome, "applied");
+    assert.deepEqual(again.projection.graph.links, wired.projection.graph.links);
+  });
+
+  test(`${shape}: add, remove, connect and disconnect are checked against the canvas before anything changes`, () => {
+    const f = fixture(shape);
+    for (const [ops, reason] of [
+      [[{ op: "add_node", type: "NoSuchNode" }], /^ops\[1\]: ComfyUI has no node type "NoSuchNode"/],
+      [[{ op: "add_node", type: "KSampler", title: "x" }], /^ops\[1\]: add_node takes type/],
+      [[{ op: "remove_node", node: "8" }], /^ops\[1\]: node "8" is not on the canvas/],
+      [[{ op: "connect", from: "4", from_slot: 0, to: "6", to_slot: 0 }], /^ops\[1\]: output MODEL \(MODEL\) of node 4 does not fit input clip \(CLIP\) of node 6/],
+      [[{ op: "connect", from: "4", from_slot: 5, to: "3", to_slot: 0 }], /^ops\[1\]: node 4 has no output slot 5/],
+      [[{ op: "connect", from: "4", from_slot: 0, to: "3", to_slot: 7 }], /^ops\[1\]: node 3 has no input slot 7/],
+      [[{ op: "connect", from: "3", from_slot: 0, to: "3", to_slot: 0 }], /^ops\[1\]: a node does not connect to itself/],
+      [[{ op: "connect", from: "4", from_slot: 0, to: "3" }], /^ops\[1\]: connect takes from, from_slot, to and to_slot/],
+      [[{ op: "disconnect", from: "4", from_slot: 0, to: "6", to_slot: 0 }], /^ops\[1\]: no link joins node 4 slot 0 to node 6 slot 0/],
+      [[{ op: "remove_node", node: "9" }, { op: "set_mode", node: "9", mode: "mute" }], /^ops\[2\]: node 9 is removed by ops\[1\]/],
+      [[{ op: "connect", from: "4", from_slot: 1, to: "6", to_slot: 0 }, { op: "remove_node", node: "4" }], /^ops\[1\]: node 4 is removed by ops\[2\]/],
+      [[{ op: "remove_node", node: "9" }, { op: "remove_node", node: "9" }], /^ops\[2\]: node 9 is removed by ops\[1\]/],
+      [[{ op: "disconnect", from: "4", from_slot: 0, to: "3", to_slot: 0 }, { op: "connect", from: "4", from_slot: 0, to: "3", to_slot: 0 }],
+        /^ops\[2\]: input slot 0 of node 3 has another link operation in this edit/]]) {
+      const result = f.model.execute(f.request("edit", { ops: [{ op: "set_widget", node: "3", widget: "steps", value: 25 }, ...ops] }));
+      assert.equal(result.outcome, "invalid", JSON.stringify(ops));
+      assert.match(result.answer.reason, reason);
+    }
+    assert.equal(f.node(3).widgets.find(w => w.name === "steps").value, 20);
+    assert.equal(f.nodes.length, 4);
+    assert.equal(f.node(3).inputs[0].link, 1);
     assert.equal(f.model.capture().sequence, 0);
   });
 
@@ -222,6 +359,40 @@ test("with auto queue on an edit refuses; a frontend without the queue store edi
   assert.equal(legacy.model.execute(legacy.request("edit", op)).outcome, "refused");
   const none = fixture("1.55", { queueStore: false });
   assert.equal(none.model.execute(none.request("edit", op)).outcome, "applied");
+});
+
+test("without the LiteGraph global add_node refuses and links still edit", () => {
+  const f = fixture("1.55", { lite: false });
+  const refused = f.model.execute(f.request("edit", { ops: [{ op: "add_node", type: "KSampler" }] }));
+  assert.equal(refused.outcome, "invalid");
+  assert.match(refused.answer.reason, /offers no node types/);
+  const result = f.model.execute(f.request("edit", { ops: [{ op: "disconnect", from: "4", from_slot: 0, to: "3", to_slot: 0 }] }));
+  assert.equal(result.outcome, "applied");
+  assert.equal(result.projection.graph.links.some(l => l.to === "3" && l.to_slot === 0), false);
+});
+
+test("add_node keeps the canvas within the nodes graph.read lists", () => {
+  const f = fixture("1.55");
+  for (let id = 100; id < 100 + MAX_NODES - 4; id++) {
+    const node = new CLASSES.SaveImage();
+    Object.assign(node, { id, type: "SaveImage", title: "s", graph: f.graph, widgets: [], inputs: [], outputs: [] });
+    f.nodes.push(node);
+  }
+  const sequence = f.model.capture().sequence;
+  const refused = f.model.execute(f.request("edit", { ops: [{ op: "add_node", type: "KSampler" }] }, sequence));
+  assert.equal(refused.outcome, "invalid");
+  assert.match(refused.answer.reason, /at most 512 nodes/);
+  const swapped = f.model.execute(f.request("edit", { ops: [{ op: "remove_node", node: "9" }, { op: "add_node", type: "KSampler" }] }, sequence));
+  assert.equal(swapped.outcome, "applied", swapped.answer?.reason);
+  assert.equal(swapped.projection.graph.nodes.length, MAX_NODES);
+});
+
+test("slot types fit by LiteGraph's rule", () => {
+  assert.equal(compatible("MODEL", "MODEL"), true);
+  assert.equal(compatible("MODEL", "CLIP"), false);
+  assert.equal(compatible("*", "CLIP"), true);
+  assert.equal(compatible("IMAGE", ""), true);
+  assert.equal(compatible("INT,FLOAT", "float"), true);
 });
 
 test("the projection is bounded: 512 nodes, 4 KB strings and inline choices that fit the frame", () => {

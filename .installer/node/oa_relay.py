@@ -1,7 +1,7 @@
 """This ComfyUI's OpenAbstractions calls, made by its helper program.
 
-library() is the IPC library ComfyUI's OA clients hand to Machine and
-Jobs.restore_installed in place of their own: every native call OA's shared
+library() is the IPC library ComfyUI's OA clients hand to Machine in place
+of their own: every native call OA's shared
 transport makes (selecting the installed runtime, opening a connection,
 writing and reading a frame, a cancellation signal) goes to the helper,
 oa_helper.py, over its standard input and output, and the helper makes it.
@@ -32,6 +32,8 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
+import stat
 import subprocess
 import sys
 import threading
@@ -177,23 +179,40 @@ class Channel:
 
 
 def _in_runtime_folder(path, folder):
-    """Whether path is a full path to a file of its own on a local drive,
-    lying inside folder, asked of the file system by identity."""
-    if not isinstance(path, str) or not os.path.isabs(path) or oa_interpreter.refused_path(path) is not None:
+    """Check local install scope before probing the recorded library leaf."""
+    if not isinstance(path, str):
         return False
-    if not os.path.isfile(path) or os.path.islink(path):
+    spelling = path.replace("/", "\\").removeprefix("\\\\?\\")
+    folder_spelling = folder.replace("/", "\\").removeprefix("\\\\?\\")
+    if not oa_interpreter._drive_absolute(spelling) or not oa_interpreter._drive_absolute(folder_spelling):
         return False
-    parent = os.path.dirname(os.path.realpath(path))
-    while True:
-        try:
-            if os.path.samefile(parent, folder):
-                return True
-        except OSError:
-            pass
-        above = os.path.dirname(parent)
-        if above == parent:
+    plain = Path(spelling)
+    if any(part.endswith((".", " ")) or ":" in part or "\0" in part for part in plain.parts[1:]):
+        return False
+    try:
+        relative = plain.relative_to(folder_spelling)
+    except ValueError:
+        return False
+    if not relative.parts or oa_interpreter.refused_path(path) is not None:
+        return False
+    try:
+        parent = Path(path).parents[len(relative.parts) - 1]
+        # Check both spellings in ancestor order before samefile follows either.
+        ancestors = dict.fromkeys(str(directory) for root in (parent, Path(folder))
+                                  for directory in (*reversed(root.parents), root))
+        if any(oa_interpreter._reparse_point(ancestor) for ancestor in ancestors):
             return False
-        parent = above
+        if not os.path.samefile(parent, folder):
+            return False
+        for part in relative.parts[:-1]:
+            parent /= part
+            if oa_interpreter._reparse_point(parent):
+                return False
+        status = os.lstat(path)
+    except OSError:
+        return False
+    attributes = getattr(status, "st_file_attributes", 0)
+    return stat.S_ISREG(status.st_mode) and not (attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def installed_library(panel=None):

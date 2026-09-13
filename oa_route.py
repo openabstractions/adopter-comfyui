@@ -10,7 +10,8 @@ extension's own folder, and OpenAbstractions knows the calls by it. Without
 the extension this ComfyUI's own interpreter makes them, as in the
 OA-built ComfyUI, whose embedded Python lies in its own folder.
 
-Each Machine, Jobs.restore_installed and Library this package makes takes
+Each Machine and Library this package makes, and each job binding it restores,
+takes
 its library from here.
 """
 

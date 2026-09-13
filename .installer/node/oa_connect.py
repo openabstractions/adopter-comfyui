@@ -1,20 +1,8 @@
 """The "Connect to OpenAbstractions" action of this ComfyUI.
 
-POST /openabstractions/connect writes this ComfyUI's application manifest
-beside this file (application-manifest.json, the Facade's
-ApplicationDescriptor in its wire form) and starts the installed
-OpenAbstractions Panel with `--register-application <that file>`: the Panel's
-own confirmation page, which an application's installer uses too
-(monitor/application_register.go). The person confirms there; this node
-registers nothing and grants nothing.
-
-The installed Panel is the program the core OpenAbstractions package records
-under Software\\OpenAbstractions\\Abstraction\\Panel (value "program"), the
-machine-wide one first, as the per-user application installers read it
-(installer/apps/app.wxs). The manifest names this extension's helper program,
-the interpreter copy in helper/ (oa_interpreter.py) that makes this ComfyUI's
-OpenAbstractions calls (oa_relay.py): a program inside this extension's
-folder, never the shared interpreter (VISION 2026-10-07).
+POST /openabstractions/connect asks the neighboring native connector to
+register itself. OpenAbstractions owns the decision to keep the application.
+The MSI and relay use the separate helper preparation and lookup below.
 
 Standard library only: this package runs inside any ComfyUI's own Python and
 installs nothing into it.
@@ -26,7 +14,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import threading
 
 if __package__:
     from . import oa_interpreter
@@ -49,22 +36,11 @@ TITLE = "ComfyUI"
 START_GUIDANCE = "OpenAbstractions starts ComfyUI when an app opens it. While Comfy Desktop is open, start ComfyUI there yourself."
 PANEL_KEY = r"Software\OpenAbstractions\Abstraction\Panel"
 RELEASE_PAGE = "https://github.com/openabstractions/redist/releases/latest"
-# The variables the Panel needs to find this account's folders and run; the
-# rest of ComfyUI's environment (its venv, tokens, proxies) stays here.
-PANEL_ENVIRONMENT = frozenset({
-    "APPDATA", "COMSPEC", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "PATH", "PATHEXT",
-    "PROGRAMDATA", "SYSTEMROOT", "TEMP", "TMP", "USERDOMAIN", "USERNAME", "USERPROFILE", "WINDIR",
-})
-
 HERE = os.path.dirname(os.path.abspath(__file__))
-
-_lock = threading.Lock()
-_panel = None  # the Panel process this ComfyUI started last
 
 
 def helper_program(folder=None):
-    """The helper program OpenAbstractions knows this ComfyUI by, copied or
-    refreshed in folder (this extension's) first. Raises InterpreterError."""
+    """Prepare the installer's private interpreter copy."""
     return oa_interpreter.ensure(folder or HERE)
 
 
@@ -161,14 +137,7 @@ def main():
     return oa_interpreter.main(ensure=lambda folder: prepare_registration(folder))
 
 
-def panel_environment(source=None):
-    """The named variables of source; Python on Windows spells every
-    os.environ name in capitals."""
-    source = os.environ if source is None else source
-    return {name: value for name, value in source.items() if name in PANEL_ENVIRONMENT}
-
-
-CONNECTOR = os.path.join(HERE, "comfyui-connector.exe")
+CONNECTOR = "comfyui-connector.exe"
 REGISTER_SECONDS = 60
 
 
@@ -200,44 +169,21 @@ def register_connector(connector, run=subprocess.run):
                                                                or outcome or "no answer")
 
 
-def connect(platform=None, panel=None, program=None, folder=None, popen=subprocess.Popen, environ=None,
-            connector=None, run=subprocess.run):
-    """Connect this ComfyUI to OpenAbstractions: the connector registers
-    itself when it is present, else the Panel's registration confirmation
-    opens for the helper program.
-
-    Returns (ok, sentence): one sentence the sidebar shows as written."""
-    global _panel
+def connect(platform=None, folder=None, run=subprocess.run):
+    """Ask the neighboring native connector to register itself, if present."""
     if (platform or sys.platform) != "win32":
         return False, "Connecting from ComfyUI works on Windows in this release."
-    connector = connector or (CONNECTOR if program is None and os.path.isfile(CONNECTOR) else None)
-    if connector is not None:
-        return register_connector(connector, run)
-    panel = panel or installed_panel()
-    if panel is None:
-        return False, "OpenAbstractions is not installed on this computer; download it from " + RELEASE_PAGE + "."
-    with _lock:
-        if _panel is not None and _panel.poll() is None:
-            return True, "The OpenAbstractions window is already open; confirm there."
-        try:
-            program = program or helper_program(folder)
-        except oa_interpreter.InterpreterError as error:
-            LOG.warning("[openabstractions] no helper program: %s", error)
-            return False, str(error)
-        try:
-            path = write_manifest(folder or HERE, program)
-        except (OSError, oa_interpreter.InterpreterError) as error:
-            LOG.warning("[openabstractions] the application manifest could not be written: %s", error)
-            return False, "This ComfyUI could not write its application manifest beside this extension."
-        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        try:
-            _panel = popen([panel, "--register-application", path], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
-                           creationflags=flags, env=panel_environment(environ))
-        except OSError as error:
-            LOG.warning("[openabstractions] the Panel could not be started: %s", error)
-            return False, "The OpenAbstractions Panel could not be started."
-    return True, "The OpenAbstractions window opened; confirm there to connect this ComfyUI."
+    folder = folder or HERE
+    try:
+        if oa_interpreter._sealed_profile(folder) is not None:
+            return False, "OpenAbstractions already manages this ComfyUI copy. Open it from OpenAbstractions."
+        connector = os.path.join(folder, CONNECTOR)
+        if os.path.isfile(connector) and not oa_interpreter._reparse_point(connector):
+            return register_connector(connector, run)
+    except (OSError, oa_interpreter.InterpreterError) as error:
+        LOG.warning("[openabstractions] ComfyUI's layout could not be checked: %s", error)
+        return False, "This ComfyUI copy could not be checked. Open it from OpenAbstractions."
+    return False, "Connect this ComfyUI from the OpenAbstractions Catalog."
 
 
 LOOPBACK = frozenset({"127.0.0.1", "::1"})
@@ -245,8 +191,7 @@ LOOPBACK = frozenset({"127.0.0.1", "::1"})
 
 def refusal(remote, content_type):
     """(status, body) refusing a request, or None to serve it. Only this
-    computer may start the Panel: a ComfyUI started with --listen 0.0.0.0
-    would otherwise let another machine open a window here. A JSON content
+    computer may request registration through the sidebar. A JSON content
     type cannot be sent cross-site without a CORS preflight, which ComfyUI
     does not answer by default."""
     if remote not in LOOPBACK:

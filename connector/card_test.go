@@ -4,9 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
-	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,7 +32,7 @@ type cardStage struct {
 	book   *service.Book
 	broker *cardBroker
 	ctx    context.Context
-	audit  string
+	logged *cardLog
 }
 
 // comfyPython is where ComfyUI's weights live: its own Python process,
@@ -47,13 +48,9 @@ func newCardStage(t *testing.T) *cardStage {
 	in.Set(instrument.Card0, instrument.FixedResource{Capacity: 48 * cardGiB})
 	table := service.NewTable(in, nil, time.Nanosecond)
 	permit := func(context.Context, *identity.Peer, string, string) error { return nil }
-	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
-	audit, err := service.OpenAudit(auditPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = audit.Close() })
-	book, err := service.OpenBook(service.BookOptions{Table: table, Hold: permit, Settle: 2 * time.Second, Audit: audit})
+	logged := &cardLog{}
+	book, err := service.OpenBook(service.BookOptions{Table: table, Hold: permit, Settle: 2 * time.Second,
+		Log: slog.New(slog.NewJSONHandler(logged, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,8 +72,10 @@ func newCardStage(t *testing.T) *cardStage {
 	served := make(chan error, 1)
 	go func() { served <- host.Serve(ctx) }()
 	cards := newRelayCards(ctx)
-	cards.dial = func() holderLeases { return res.New(endpoint) }
-	s := &cardStage{t: t, in: in, book: book, ctx: ctx, audit: auditPath}
+	cards.dial = func(context.Context) holderLeases {
+		return res.NewWithTransport(listen.FrameClient{Endpoint: endpoint})
+	}
+	s := &cardStage{t: t, in: in, book: book, ctx: ctx, logged: logged}
 	s.line(cards, "prompt_end", nil) // starts the broker, as the pack's first line does
 	s.broker = cards.broker
 	t.Cleanup(func() {
@@ -175,18 +174,14 @@ func TestCardIdleComfyUIGivesWayWhenOANeedsTheMemory(t *testing.T) {
 		if sentence != want {
 			t.Fatalf("the sentence reads %q, want %q", sentence, want)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testWait(t)):
 		t.Fatal("no sentence told the yield")
 	}
 	// The Panel's Memory activity reads the lease's label and the freed
-	// record from the book's audit (RES-L10).
-	lines, err := service.ReadAudit(s.audit, 64)
-	if err != nil {
-		t.Fatal(err)
-	}
-	all := strings.Join(lines, "\n")
-	if !strings.Contains(all, `"event":"label"`) || !strings.Contains(all, `"label":"ComfyUI: Wan 2.2"`) || !strings.Contains(all, `"event":"freed"`) {
-		t.Fatalf("the audit lacks ComfyUI's label or the freed record:\n%s", all)
+	// record from the book's log records (RES-L10).
+	all := s.logged.String()
+	if !strings.Contains(all, `"oa_event":"resource.label"`) || !strings.Contains(all, `"label.private":"ComfyUI: Wan 2.2"`) || !strings.Contains(all, `"oa_event":"resource.freed"`) {
+		t.Fatalf("the log lacks ComfyUI's label or the freed record:\n%s", all)
 	}
 }
 
@@ -229,7 +224,7 @@ func TestCardLoadPointFreesOnlyWhatTheLoadDoesNotUse(t *testing.T) {
 	if err == nil || b != nil {
 		t.Fatal("a broker without a lease service was made")
 	}
-	b, err = newCardBroker(res.New(""), func(error) {})
+	b, err = newCardBroker(res.NewWithTransport(listen.FrameClient{}), func(error) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +242,7 @@ func TestCardLoadPointFreesOnlyWhatTheLoadDoesNotUse(t *testing.T) {
 // not granted with a word, and nothing waits.
 func TestCardWithoutTheServiceFailsOpen(t *testing.T) {
 	cards := newRelayCards(context.Background())
-	cards.dial = func() holderLeases { return res.New("") }
+	cards.dial = func(context.Context) holderLeases { return res.NewWithTransport(listen.FrameClient{}) }
 	t.Cleanup(cards.close)
 	request := map[string]json.RawMessage{"op": json.RawMessage(`"card_load"`), "name": json.RawMessage(`"m1"`), "bytes": json.RawMessage(`1073741824`)}
 	began := time.Now()
@@ -261,4 +256,22 @@ func TestCardWithoutTheServiceFailsOpen(t *testing.T) {
 	if time.Since(began) > 10*time.Second {
 		t.Fatalf("an unreachable service held the load %s", time.Since(began))
 	}
+}
+
+// cardLog is the log the served book writes from its own goroutines.
+type cardLog struct {
+	mu  sync.Mutex
+	out strings.Builder
+}
+
+func (l *cardLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.out.Write(p)
+}
+
+func (l *cardLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.out.String()
 }

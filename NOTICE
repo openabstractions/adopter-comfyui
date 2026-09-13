@@ -2,3 +2,8 @@ adopter-comfyui
 Copyright 2026 the openabstractions contributors
 
 Licensed under the Apache License, Version 2.0. See LICENSE.
+
+Exception: upstream/desktop-oa.patch modifies Comfy-Desktop
+(https://github.com/Comfy-Org/Comfy-Desktop) and contains Comfy-Desktop
+lines. That file is licensed AGPL-3.0-or-later. See LICENSE-AGPL-3.0.
+Every other file in this repository is licensed Apache-2.0.

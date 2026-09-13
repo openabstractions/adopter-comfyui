@@ -31,13 +31,28 @@ type nativeAgentStop struct {
 	answer  chan byte
 }
 
-func (b *nativeGraphBridge) requestAgentStop(key string) byte {
+// The stops the connector asks the node for over the verified node channel
+// (node/oa_appmodel_bridge.py serve_channel). An agent's and the person's stop
+// carry the launch's key: {"type":"agent_stop"|"person_stop","id","key"}.
+// Comfy Desktop's takeover is {"type":"takeover","id"}: any connector that
+// verified the served process against OA's start record sends it, and the
+// node accepts it only in a server OA started. Each answers
+// {"type":"agent_stop_result","id","outcome"}.
+const (
+	agentStopMessage  = "agent_stop"
+	personStopMessage = "person_stop"
+	takeoverMessage   = "takeover"
+)
+
+// requestNodeStop sends one stop message and answers A requested, P person
+// using it, U unavailable or T uncertain.
+func (b *nativeGraphBridge) requestNodeStop(kind, key string) byte {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	id := agentStopKey()
 	b.mu.Lock()
 	c, check := b.channel, b.check
-	if id == "" || key == "" || c == nil || check == nil || b.stopPending != nil {
+	if id == "" || (key == "") != (kind == takeoverMessage) || c == nil || check == nil || b.stopPending != nil {
 		b.mu.Unlock()
 		return 'U'
 	}
@@ -52,7 +67,11 @@ func (b *nativeGraphBridge) requestAgentStop(key string) byte {
 	if check() != nil {
 		return 'U'
 	}
-	raw, err := json.Marshal(map[string]string{"type": "agent_stop", "id": id, "key": key})
+	message := map[string]string{"type": kind, "id": id}
+	if key != "" {
+		message["key"] = key
+	}
+	raw, err := json.Marshal(message)
 	if err != nil {
 		return 'U'
 	}
@@ -95,17 +114,54 @@ func (h *host) bindAgentStop(pid int, key string) func() {
 	return func() {
 		h.mu.Lock()
 		h.stopPID, h.stopKey = 0, ""
+		if h.stopAccepted == pid {
+			h.stopAccepted = 0
+		}
 		h.mu.Unlock()
 	}
 }
 
-func (h *host) requestAgentStop() byte {
+// requestAgentStop is an agent's backend.stop: the node refuses it while the
+// person uses ComfyUI.
+func (h *host) requestAgentStop() byte { return h.requestStop(agentStopMessage) }
+
+// requestPersonStop is the person's Stop in OA's Panel: the node drains its
+// queue and ends with no in-use refusal.
+func (h *host) requestPersonStop() byte { return h.requestStop(personStopMessage) }
+
+func (h *host) requestStop(kind string) byte {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.served == nil || !h.owned || h.served.PID != h.stopPID || h.stopKey == "" {
 		return 'U'
 	}
-	return h.graph.requestAgentStop(h.stopKey)
+	status := h.graph.requestNodeStop(kind, h.stopKey)
+	if status == 'A' {
+		h.stopAccepted = h.stopPID
+	}
+	return status
+}
+
+// requestTakeover tells the node of the served OA-started process pid that
+// Comfy Desktop runs the install now. It answers whether the node accepted.
+func (h *host) requestTakeover(pid int) bool {
+	accepted := h.graph.requestNodeStop(takeoverMessage, "") == 'A'
+	if accepted {
+		h.mu.Lock()
+		h.stopAccepted = pid
+		h.mu.Unlock()
+	}
+	return accepted
+}
+
+// takeStopAccepted reports whether the node of process pid accepted a stop,
+// and forgets it.
+func (h *host) takeStopAccepted(pid int) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	accepted := pid != 0 && h.stopAccepted == pid
+	h.stopAccepted = 0
+	return accepted
 }
 
 // A portable start uses the same Panel record as a persistent Desktop start.

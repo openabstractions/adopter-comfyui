@@ -140,7 +140,7 @@ class ImageTests(unittest.TestCase):
                     return Row(outcome=offer_outcome, offers=[Row(names=[name]) for name in (names or [])])
                 return Row(offer=offer)
 
-            def resolve_asks_choices(self, *, scope):
+            def resolve_asks_application_v2(self, *, scope):
                 calls.append(("choices", scope))
                 return choice
 

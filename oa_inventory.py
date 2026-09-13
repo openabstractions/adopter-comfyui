@@ -137,7 +137,7 @@ def cancel_work(identity, owner, budget=BUDGET_SECONDS):
     """Cancel a current inventory identity through the same selected job owner."""
     from abstraction.facade import Scope
     from abstraction.job.acceptance import RequestIdentity
-    jobs = (_machine_factory or _default_machine)(time.monotonic() + budget).resolve_jobs(scope=Scope.LOCAL)
+    jobs = (_machine_factory or _default_machine)(time.monotonic() + budget).resolve_job_acceptance(scope=Scope.LOCAL)
     if jobs.get_history_window().logical_owner != owner:
         return "unavailable"
     return jobs.cancel_work(RequestIdentity(**identity)).outcome

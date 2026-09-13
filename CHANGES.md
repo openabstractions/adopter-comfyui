@@ -1,5 +1,29 @@
 # Changes
 
+## 0.9.0
+
+### Canvas edits
+
+- Agents add, remove and connect nodes on the open canvas: `graph.edit` takes `add_node`, `remove_node`, `connect` and `disconnect`, and its answer lists the ids of added nodes as `added` (GRAPH.md).
+
+### ComfyUI's page in OpenAbstractions
+
+- ComfyUI's page and its Setup card show the integration's state and the ComfyUI copies on this computer from ComfyUI's own declarations: the connector's image carries a Panel manifest (`OA_PANEL_MANIFEST`), and the helper publishes the contexts `integration` and `hosts` with the commands `host.connect`, `host.use`, `host.add` and `integration.undo`. Connecting a ComfyUI copy OpenAbstractions did not build, and undoing an update, are the person's own clicks.
+- After a direct MSI install or major upgrade commits, the installer runs `comfyui-connector install-finish` to connect the chosen ComfyUI, request native registration and write the Start menu shortcut. Use Setup to remove an earlier OpenAbstractions build of ComfyUI.
+- ComfyUI asks for its own picture setup: once the person keeps the connector, it sends the installer's request through applications@3 `RequestSetup("image")`, and OpenAbstractions asks one setup question naming ComfyUI. Setup's Finish no longer asks about ComfyUI.
+
+### Model folders
+
+- The adapter publishes the folders ComfyUI reads model files from as entities of the App Model kind `model_folders` in its `model_folders` context, one `{"path": "<absolute folder>"}` each: ComfyUI's models tree and every folder its own `folder_paths` registers, `extra_model_paths.yaml` folders included. The node pack serves them to the adapter at `/openabstractions/model_folders`. OA keeps its own model files in these folders, and no longer reads ComfyUI's `extra_model_paths.yaml`, `extra_models_config.yaml` or `listening.json` for this.
+
+### Desktop backend download
+
+- The AMD backend download follows its OA job with FollowWork: each change of state or progress answers at once, and a read with no change waits up to 30 s.
+
+### Logging
+
+- The ComfyUI server OA starts for a Comfy Desktop install writes its output to OA logging as records of the comfyui application, one per line, with `output.stream`, `output.program` and `output.launch`. The connector's `output-relay` holds the output pipes beside the server and outlives the connector. `server.log` is no longer written; read the lines with `openabstractions logs --app comfyui`.
+
 ## 0.8.0
 
 ### Application identity, Connect and native relay

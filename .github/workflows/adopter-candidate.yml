@@ -1,0 +1,104 @@
+name: Adopter release candidate
+run-name: adopter candidate v${{ inputs.version }} at ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact adopter release version
+        required: true
+      core_version:
+        description: Exact published core version
+        required: true
+      core_pin_sha256:
+        description: Reviewed SHA-256 of the published CorePin
+        required: true
+      core_preview_tag:
+        description: Approved preview release for rehearsal. Leave empty for stable.
+      core_preview_run:
+        description: Successful redist core candidate run for that preview
+      core_preview_source:
+        description: Exact public redist commit for that preview
+      msi_run:
+        description: Successful openabstractions/redist app-signing run that signed this commit's MSI
+        required: true
+      msi_artifact:
+        description: Signed artifact ID from that run
+        required: true
+      msi_digest:
+        description: SHA-256 of the signed artifact ZIP
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: adopter-candidate-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    outputs:
+      artifact-id: ${{ steps.candidate.outputs.artifact-id }}
+      artifact-digest: ${{ steps.candidate.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: '1.26.5'
+          cache: false
+      - name: Test signed launcher input checks
+        shell: pwsh
+        run: |
+          python .installer/bootstrap/build_bootstrap.py --test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s .installer/bootstrap
+      - name: Acquire the reviewed core pin and signed Setup
+        shell: pwsh
+        env:
+          CORE_VERSION: ${{ inputs.core_version }}
+          CORE_PIN_SHA256: ${{ inputs.core_pin_sha256 }}
+          CORE_PREVIEW_TAG: ${{ inputs.core_preview_tag }}
+          CORE_PREVIEW_RUN: ${{ inputs.core_preview_run }}
+          CORE_PREVIEW_SOURCE: ${{ inputs.core_preview_source }}
+        run: |
+          $preview = @()
+          if ($env:CORE_PREVIEW_TAG -or $env:CORE_PREVIEW_RUN -or $env:CORE_PREVIEW_SOURCE) {
+            if (-not ($env:CORE_PREVIEW_TAG -and $env:CORE_PREVIEW_RUN -and $env:CORE_PREVIEW_SOURCE)) {
+              throw 'Supply the preview tag, core run and core source together'
+            }
+            $preview = @('--preview-tag', $env:CORE_PREVIEW_TAG, '--preview-run', $env:CORE_PREVIEW_RUN, '--preview-source', $env:CORE_PREVIEW_SOURCE)
+          }
+          $receipt = python .installer/receive_core_inputs.py --version $env:CORE_VERSION --pin-sha256 $env:CORE_PIN_SHA256 --out core-inputs --setup @preview
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $receipt | Set-Content -LiteralPath core-intake.json -Encoding utf8NoBOM
+      - name: Verify the signed MSI and build its launcher
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          CORE_PIN_SHA256: ${{ inputs.core_pin_sha256 }}
+          MSI_RUN: ${{ inputs.msi_run }}
+          MSI_ARTIFACT: ${{ inputs.msi_artifact }}
+          MSI_DIGEST: ${{ inputs.msi_digest }}
+        run: |
+          python .installer/bootstrap/candidate.py prepare --version $env:VERSION --pin core-inputs/core-pin.json --pin-sha256 $env:CORE_PIN_SHA256 --core-acquisition core-intake.json --msi-run $env:MSI_RUN --msi-artifact $env:MSI_ARTIFACT --msi-digest $env:MSI_DIGEST --out candidate
+      # The launcher is signed by redist's app-signing workflow from this artifact
+      # (owner policy 2026-12-02: signing secrets stay in redist); adopter-finish.yml
+      # binds the signed launcher to this candidate.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        id: candidate
+        with:
+          name: adopter-unsigned-${{ inputs.version }}-${{ github.run_attempt }}
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 7

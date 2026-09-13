@@ -5,12 +5,15 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -49,8 +52,10 @@ func TestComfyLoggingReachesTheServiceAsTheConnector(t *testing.T) {
 		t.Skip(err)
 	}
 	records := filepath.Join(os.Getenv("LOCALAPPDATA"), "OpenAbstractions", "logging", "records.jsonl")
-	if _, err := os.Stat(records); err != nil {
-		t.Skip("no OpenAbstractions logging records on this computer: ", err)
+	_, plainErr := os.Stat(records)
+	_, historyErr := os.Stat(records + ".history")
+	if plainErr != nil && historyErr != nil {
+		t.Skip("no OpenAbstractions logging records on this computer: ", plainErr)
 	}
 	connector, err := os.Executable()
 	if err != nil {
@@ -117,9 +122,30 @@ func TestComfyLoggingReachesTheServiceAsTheConnector(t *testing.T) {
 	}
 }
 
-// findRecord is the last line of the records file that carries marker.
+// findRecord is the last stored line that carries marker: in the newest
+// gzip segment of the runtime's tiered store, or in a plain records file.
 func findRecord(t *testing.T, records, marker string) []byte {
 	t.Helper()
+	segments, _ := filepath.Glob(filepath.Join(records+".history", "*.jsonl.gz"))
+	if len(segments) > 0 {
+		sort.Strings(segments)
+		raw, err := os.ReadFile(segments[len(segments)-1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plain []byte
+		if z, err := gzip.NewReader(bytes.NewReader(raw)); err == nil {
+			// A member being appended ends the read early; earlier rows stay.
+			plain, _ = io.ReadAll(z)
+		}
+		var found []byte
+		for _, line := range bytes.Split(plain, []byte{'\n'}) {
+			if bytes.Contains(line, []byte(marker)) {
+				found = append([]byte(nil), line...)
+			}
+		}
+		return found
+	}
 	f, err := os.Open(records)
 	if err != nil {
 		t.Fatal(err)

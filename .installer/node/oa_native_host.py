@@ -7,11 +7,18 @@ inherited control handles, two private graph DATA handles, the application
 manifest and the installed runtime's application-model library. MCP parsing,
 schemas and retirement belong to the shared SDK, which this node pack carries
 in oa_client. The control channel has fixed one-byte requests, one bounded ARM
-acknowledgement and one bounded answer naming the served ComfyUI's port and
-output folder; it cannot carry an OA request, path, command, environment or
-argument tail. Agent workflow commands use ComfyUI's own HTTP API on the
-loopback listener the connector proved belongs to this ComfyUI.
+acknowledgement, one bounded answer naming the served ComfyUI's port and
+output folder, and the integration maintenance frame M. M carries one JSON
+request of at most 8 KiB with a closed set of members (op, and host, folder
+or by_person; connector/integration_windows.go refuses any other) and reads
+one JSON answer of at most 256 KiB. A change (connect, use, add, undo) is
+accepted at once with a ticket, runs in the connector, and is read with
+short result requests, so the channel is never held for its run. The channel
+carries no OA request, command line, environment or argument tail. Agent
+workflow commands use ComfyUI's own HTTP API on the loopback listener the
+connector proved belongs to this ComfyUI.
 """
+import base64
 import collections
 from contextlib import ExitStack, contextmanager
 import errno
@@ -22,11 +29,13 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import stat
 import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.parse
 import uuid
 from pathlib import Path
@@ -47,7 +56,46 @@ UNSIGNED_NOTES = {"desktop_unsigned": DESKTOP_UNSIGNED, "comfy_desktop_unsigned"
 
 
 class GraphUnavailable(RuntimeError):
-    """Fixed diagnostic; never carries page data or credentials."""
+    """Fixed diagnostic; never carries page data or credentials. page_error is
+    the error name the page reported for a request it threw on, or ""; cause
+    is the (reason, detail) the canvas context closed with, or None when the
+    page is gone and the context closed plainly."""
+
+    def __init__(self, diagnostic, page_error="", cause=None):
+        super().__init__(diagnostic)
+        self.page_error, self.cause = page_error, cause
+
+
+_ERROR_NAME = re.compile(r"[A-Za-z]{1,40}")
+
+
+def _page_error(answer):
+    """The error name in a page's page_error:<name> answer, or ""."""
+    reason = answer[1].get("reason") if answer is not None and isinstance(answer[1], dict) else None
+    if isinstance(reason, str) and reason.startswith("page_error:") and _ERROR_NAME.fullmatch(reason[len("page_error:"):]):
+        return reason[len("page_error:"):]
+    return ""
+
+
+# The cause a canvas context closes with when the page stops answering or
+# throws (FAC-M11). The detail is built only from these fixed sentences, the
+# step of the operation sent to the page and an error's class name; it never
+# carries an exception's message, a node's value, a prompt, a path or other
+# page text.
+GRAPH_STEPS = {"edit": "editing the canvas", "run": "running the canvas",
+               "choices": "listing a widget's choices", "reveal": "showing a node"}
+GRAPH_STEP_OTHER = "working on the canvas"
+UNRESPONSIVE_DETAIL = "The page stopped answering while %s."
+THREW_DETAIL = "The page threw %s %s while %s."
+
+
+def graph_cause(operation, page_error=""):
+    """The (reason, detail) for operation's page that stopped answering, or
+    threw the error class page_error."""
+    step = GRAPH_STEPS.get(operation, GRAPH_STEP_OTHER)
+    if isinstance(page_error, str) and _ERROR_NAME.fullmatch(page_error):
+        return "app:page_error", THREW_DETAIL % ("an" if page_error[0] in "AEIOUaeiou" else "a", page_error, step)
+    return "app:page_unresponsive", UNRESPONSIVE_DETAIL % step
 
 
 def native_registry(instance, registry_type, records, refusal_type, library=None):
@@ -56,7 +104,7 @@ def native_registry(instance, registry_type, records, refusal_type, library=None
         # handler boundary. No MCP parsing or core decision is duplicated here.
         def __init__(self):
             options = {} if library is None else {"library": library}
-            super().__init__(instance, extensions=("proposal", "async"), bounds={"snapshot_bytes": SNAPSHOT_BYTES,"calls_in_flight":1},
+            super().__init__(instance, extensions=("proposal", "async", "by_person"), bounds={"snapshot_bytes": SNAPSHOT_BYTES,"calls_in_flight":1},
                              **options)
             self.native_invocation = threading.local()
 
@@ -78,6 +126,12 @@ def native_registry(instance, registry_type, records, refusal_type, library=None
                 self.native_invocation.value = previous
 
         def _read_callback(self, context):
+            folders = getattr(self, "native_model_folders", None)
+            if folders is not None and context is folders.context and not folders.known():
+                # The runtime counts every file as read while this ComfyUI's
+                # folders are not known (ModelFolders).
+                return records.ContextSnapshot(outcome=records.ReadingOutcome.UNAVAILABLE,
+                    context=context.ref(), revision=context.revision, reason="model_folders:unknown")
             graph = getattr(self,"native_graph",None)
             if graph is None: return super()._read_callback(context)
             with graph.lock:
@@ -130,7 +184,7 @@ READ_BYTES = 200 * 1024
 MODES = ("always", "bypass", "mute")
 WIDGET_KINDS = ("int", "float", "string", "bool", "combo", "seed")
 _NODE_ID = re.compile(r"(?:0|[1-9][0-9]{0,15})\Z")
-NO_PAGE = ("No ComfyUI page is attached; open ComfyUI with oa_applications_open, "
+NO_PAGE =("No ComfyUI page is attached; open ComfyUI with oa_applications_open, "
            "and its canvas attaches once the page loads")
 
 
@@ -297,15 +351,71 @@ def _find(view, node_id):
     return next((node for node in view["nodes"] if node["id"] == node_id), None)
 
 
+EDIT_OPS = ("set_widget", "set_mode", "add_node", "remove_node", "connect", "disconnect")
+LINK_FIELDS = ("from", "from_slot", "to", "to_slot")
+
+
+def compatible(output, input):
+    """LiteGraph's own slot rule: an empty or "*" type takes any type, and
+    comma-separated lists fit when they share a type, ignoring case."""
+    a, b = (str(output) if output else ""), (str(input) if input else "")
+    if not a or not b or a == "*" or b == "*" or a == b:
+        return True
+    right = b.lower().split(",")
+    return any(kind in right for kind in a.lower().split(","))
+
+
+def _absent(where, node_id):
+    return where + "node %s is not on the canvas; graph.read lists the nodes" % json.dumps(node_id)
+
+
+def _check_link(view, op, where):
+    kind = op["op"]
+    if set(op) != {"op", *LINK_FIELDS}:
+        return where + "%s takes from, from_slot, to and to_slot as graph.read lists a link" % kind
+    source = _find(view, op["from"]) if isinstance(op["from"], str) else None
+    target = _find(view, op["to"]) if isinstance(op["to"], str) else None
+    if source is None:
+        return _absent(where, op["from"])
+    if target is None:
+        return _absent(where, op["to"])
+    if type(op["from_slot"]) is not int or not 0 <= op["from_slot"] < len(source["outputs"]):
+        return where + "node %s has no output slot %s" % (source["id"], json.dumps(op["from_slot"]))
+    if type(op["to_slot"]) is not int or not 0 <= op["to_slot"] < len(target["inputs"]):
+        return where + "node %s has no input slot %s" % (target["id"], json.dumps(op["to_slot"]))
+    if kind == "disconnect":
+        if {name: op[name] for name in LINK_FIELDS} not in view["links"]:
+            return where + "no link joins node %s slot %d to node %s slot %d; graph.read lists the links" % (
+                op["from"], op["from_slot"], op["to"], op["to_slot"])
+        return None
+    if source is target:
+        return where + "a node does not connect to itself"
+    output, input = source["outputs"][op["from_slot"]], target["inputs"][op["to_slot"]]
+    if not compatible(output["type"], input["type"]):
+        return where + "output %s (%s) of node %s does not fit input %s (%s) of node %s" % (
+            output["name"], output["type"], op["from"], input["name"], input["type"], op["to"])
+    return None
+
+
 def check_op(view, op, index):
     """One graph.edit operation checked against the agent's view: None, or
     the plain reason it is refused."""
     where = "ops[%d]: " % index
-    if not isinstance(op, dict) or op.get("op") not in ("set_widget", "set_mode"):
-        return where + "op is set_widget or set_mode"
+    if not isinstance(op, dict) or op.get("op") not in EDIT_OPS:
+        return where + "op is set_widget, set_mode, add_node, remove_node, connect or disconnect"
+    if op["op"] == "add_node":
+        if set(op) != {"op", "type"} or not isinstance(op["type"], str) or not 0 < len(op["type"]) <= 256:
+            return where + "add_node takes type, a ComfyUI node class such as KSampler"
+        return None
+    if op["op"] in ("connect", "disconnect"):
+        return _check_link(view, op, where)
     node = _find(view, op.get("node")) if isinstance(op.get("node"), str) else None
     if node is None:
-        return where + "node %s is not on the canvas; graph.read lists the nodes" % json.dumps(op.get("node"))
+        return _absent(where, op.get("node"))
+    if op["op"] == "remove_node":
+        if set(op) != {"op", "node"}:
+            return where + "remove_node takes node"
+        return None
     if op["op"] == "set_mode":
         if set(op) != {"op", "node", "mode"} or op["mode"] not in MODES:
             return where + "set_mode takes node and mode: always, bypass or mute"
@@ -338,12 +448,49 @@ def check_op(view, op, index):
     return None
 
 
+def _touches(op):
+    if op["op"] in ("connect", "disconnect"):
+        return (op["from"], op["to"])
+    return () if op["op"] == "add_node" else (op["node"],)
+
+
+def check_ops(view, ops):
+    """A graph.edit's operations checked against the agent's view, each on
+    its own and then together: a node the edit removes appears in no other
+    operation, each input slot takes one link operation, and the canvas stays
+    within MAX_NODES. None, or the plain reason the edit is refused."""
+    for index, op in enumerate(ops):
+        reason = check_op(view, op, index)
+        if reason:
+            return reason
+    removed, inputs = {}, set()
+    for index, op in enumerate(ops):
+        if op["op"] == "remove_node":
+            removed.setdefault(op["node"], index)
+    for index, op in enumerate(ops):
+        for node_id in _touches(op):
+            if removed.get(node_id, index) != index:
+                return "ops[%d]: node %s is removed by ops[%d] in this edit" % (index, node_id, removed[node_id])
+        if op["op"] in ("connect", "disconnect"):
+            if (op["to"], op["to_slot"]) in inputs:
+                return "ops[%d]: input slot %d of node %s has another link operation in this edit" % (
+                    index, op["to_slot"], op["to"])
+            inputs.add((op["to"], op["to_slot"]))
+    adds = sum(op["op"] == "add_node" for op in ops)
+    if adds and len(view["nodes"]) - len(removed) + adds > MAX_NODES:
+        return "the canvas holds at most %d nodes graph.read lists" % MAX_NODES
+    return None
+
+
 class GraphSession:
     """The open canvas of one attached ComfyUI page, mapped into the shared
     application core as the graph context and the graph.* commands."""
     def __init__(self, registry, incoming, outgoing, read_frame, write_frame, refusal_type, timeout=30, shutdown=None, arm_ack=None,
-                 show_page=None, follow=None):
+                 show_page=None, follow=None, phase=None):
         self.registry, self.incoming, self.outgoing = registry, incoming, outgoing
+        # phase(message) takes each phase frame the connector pushes on this
+        # pipe, and phase(None) its end (serve's on_phase).
+        self.phase = phase
         self.read_frame, self.write_frame, self.Refuse = read_frame, write_frame, refusal_type
         self.timeout, self.lock = timeout, threading.RLock()
         self.shutdown = shutdown
@@ -388,7 +535,9 @@ class GraphSession:
             "required": ["ops"], "additionalProperties": False},
             title="Edit the canvas",
             description="Edit the open canvas as one ComfyUI undo step with ops "
-                        "{op: set_widget, node, widget, value} and {op: set_mode, node, mode: always, bypass or mute}.")
+                        "{op: set_widget, node, widget, value}, {op: set_mode, node, mode: always, bypass or mute}, "
+                        "{op: add_node, type}, whose new ids the answer lists as added, {op: remove_node, node} and "
+                        "{op: connect or disconnect, from, from_slot, to, to_slot} as graph.read lists a link.")
         registry.command("graph.run", self.run, "commit", input_schema={
             "type": "object", "properties": {"expected_revision": revision}, "additionalProperties": False},
             title="Run the canvas",
@@ -433,7 +582,10 @@ class GraphSession:
 
     entities = ()
 
-    def _retire(self, status="closed", preserve_new=False, retire_page=False):
+    def _retire(self, status="closed", preserve_new=False, retire_page=False, cause=None):
+        """Close the canvas context: with cause (reason, detail) when the page
+        stopped answering or threw, so calls naming it read unavailable with
+        that cause; plainly when the page is gone."""
         if retire_page and self.binding is not None:
             self.blocked_page = self.binding[:2]
         held = self.held if preserve_new and self.held is not None else None
@@ -442,7 +594,12 @@ class GraphSession:
             if binding == self.binding or binding[:2] == self.blocked_page:
                 held = None
         if self.context is not None:
-            self.context.close()
+            if cause is not None:
+                self.context.close_cause(*cause)
+            else:
+                self.context.close()
+            if self.pending is not None:
+                self.pending["cause"] = cause
         self.context, self.view = None, None
         self.entities = ()
         self.held = held
@@ -490,6 +647,13 @@ class GraphSession:
                 if body is None or len(body) > GRAPH_LIMIT: raise GraphUnavailable("graph channel ended")
                 message = json.loads(body, object_pairs_hook=self._unique)
                 if not isinstance(message, dict): raise ValueError("graph body")
+                if message.get("type") == "phase":
+                    if (set(message) != {"type", "phase", "cause"} or message["phase"] not in PHASES
+                            or not isinstance(message["cause"], str) or len(message["cause"]) > 512):
+                        raise ValueError("graph phase")
+                    if self.phase is not None:
+                        self.phase(message)
+                    continue
                 with self.lock:
                     if self.ended: return
                     if message.get("type") == "arm_ack":
@@ -530,6 +694,9 @@ class GraphSession:
         except (OSError, ValueError, TypeError, GraphUnavailable, EOFError, RecursionError):
             with self.lock:
                 self._retire("transport_failed")
+                closing = self.ended
+            if self.phase is not None and not closing:
+                self.phase(None)
 
     def _result(self, message):
         if (not {"type","id","generation","page","workflow","outcome"} <= set(message)
@@ -556,7 +723,8 @@ class GraphSession:
         elif message["outcome"] in ("unavailable", "unknown"):
             # A stale answer only says the person's newer projection is on its
             # way; the canvas stays attached.
-            self._retire("transport_failed", preserve_new=True, retire_page=True)
+            self._retire("transport_failed", preserve_new=True, retire_page=True,
+                         cause=graph_cause(pending["request"]["operation"], _page_error((message["outcome"], answer))))
         pending["answer"] = (message["outcome"], answer or {})
         pending["done"].set()
 
@@ -601,14 +769,37 @@ class GraphSession:
             with self.lock:
                 answer = pending["answer"]
             if answer is None or answer[0] in ("unavailable", "unknown"):
-                raise GraphUnavailable("graph response unavailable")
+                raise GraphUnavailable("graph response unavailable", _page_error(answer))
             return answer
-        except (OSError, ValueError, GraphUnavailable):
-            with self.lock: self._retire("transport_failed", preserve_new=True, retire_page=True)
-            raise GraphUnavailable("graph bridge unavailable") from None
+        except (OSError, ValueError, GraphUnavailable) as error:
+            thrown = getattr(error, "page_error", "")
+            with self.lock:
+                # A timeout or a failed write closes the request's canvas with
+                # the page's cause; a page answer that broke the protocol
+                # (ValueError) closes it plainly.
+                stopped = not isinstance(error, ValueError) and self.binding == pending["binding"]
+                self._retire("transport_failed", preserve_new=True, retire_page=True,
+                             cause=graph_cause(operation, thrown) if stopped else None)
+                cause = pending.get("cause")
+            # The call's context is closed now. The core answers it unavailable
+            # with the cause, or not_found with reason context after a plain
+            # close (CONTRACT FAC-M11); this line keeps the cause in the log.
+            _log("graph.%s: %s; the canvas context is retired" % (
+                operation, "the page threw " + thrown if thrown else "the page stopped answering (%s)" % error))
+            raise GraphUnavailable("graph bridge unavailable", thrown, cause) from None
         finally:
             with self.lock:
                 if self.pending is pending: self.pending = None
+
+    def _lost(self, error):
+        """The refusal of a call whose page was lost during it. A call naming
+        the canvas context gets the core's answer for the closed context, and
+        the core sets this refusal aside. A call naming another context (the
+        gateway's most recent one) gets this refusal: the page's cause as an
+        application's unknown, or the plain no-page answer once the page is gone."""
+        if error.cause is not None:
+            return self.Refuse("unknown", *error.cause)
+        return self.Refuse("unsupported", NO_PAGE)
 
     def _refused(self, outcome, answer, default):
         reason = answer.get("reason") if isinstance(answer.get("reason"), str) else ""
@@ -635,8 +826,8 @@ class GraphSession:
             outcome, answer = self._request("choices", {"node": arguments["node"], "widget": arguments["widget"],
                                                         "query": arguments.get("query", ""),
                                                         "cursor": arguments.get("cursor", "")}, strict=False)
-        except GraphUnavailable:
-            raise self.Refuse("unsupported", NO_PAGE) from None
+        except GraphUnavailable as error:
+            raise self._lost(error) from None
         if outcome != "applied":
             raise self._refused(outcome, answer, "the choices could not be listed")
         rows = answer.get("choices") if isinstance(answer.get("choices"), list) else []
@@ -651,17 +842,26 @@ class GraphSession:
         with self.lock:
             view = self._attached()
             self._fence(call)
-            for index, op in enumerate(ops):
-                reason = check_op(view, op, index)
-                if reason:
-                    raise self.Refuse("invalid", reason[:512])
+            reason = check_ops(view, ops)
+            if reason:
+                raise self.Refuse("invalid", reason[:512])
         try:
             outcome, answer = self._request("edit", {"ops": ops}, call)
-        except GraphUnavailable:
-            raise self.Refuse("unknown", "internal") from None
+        except GraphUnavailable as error:
+            raise self._lost(error) from None
         if outcome != "applied":
             raise self._refused(outcome, answer, "ComfyUI refused the edit")
-        return {"applied": len(ops), "revision": self.revision()}
+        result = {"applied": len(ops), "revision": self.revision()}
+        adds = sum(op["op"] == "add_node" for op in ops)
+        if adds:
+            # The ids the added nodes took on the page, as the new view lists them.
+            with self.lock:
+                listed = {node["id"] for node in self.view["nodes"]} if self.view is not None else set()
+            rows = answer.get("added") if isinstance(answer.get("added"), list) else []
+            result["added"] = [row for row in rows[:adds] if isinstance(row, str) and row in listed]
+            if len(result["added"]) != adds:
+                _log("graph.edit: the page answered %d of %d added node ids" % (len(result["added"]), adds))
+        return result
 
     def run(self, call):
         with self.lock:
@@ -671,8 +871,8 @@ class GraphSession:
             raise self.Refuse("unsupported", "This adapter follows no runs")
         try:
             outcome, answer = self._request("run", {}, call)
-        except GraphUnavailable:
-            raise self.Refuse("unknown", "internal") from None
+        except GraphUnavailable as error:
+            raise self._lost(error) from None
         if outcome != "applied":
             raise self._refused(outcome, answer, "ComfyUI queued nothing")
         prompts = [p for p in answer.get("prompts", ()) if _graph_token(p)] if isinstance(answer.get("prompts"), list) else []
@@ -740,8 +940,12 @@ JOBS_KEPT = 64
 # The node pack's route that delivers a workflow's model through OA's download
 # service (adopter-comfyui oa_model_downloads.py).
 MODEL_DOWNLOAD_ROUTE = "/openabstractions/models/download"
+# Its route that delivers a workflow's missing models as one OA download group.
+MODEL_SET_ROUTE = MODEL_DOWNLOAD_ROUTE + "-set"
+# A job.cancel that arrived before the job's set was posted.
+CANCEL_PENDING = "cancel-pending"
 MODELS_LIMIT = 32
-MODEL_STATES = ("present", "complete", "waiting", "unavailable", "failed", "refused")
+MODEL_STATES = ("present", "complete", "waiting", "unavailable", "failed", "refused", "cancelled")
 MODEL_INPUT_CATEGORIES = {"unet_name": "diffusion_models", "ckpt_name": "checkpoints", "clip_name": "text_encoders",
                           "vae_name": "vae", "lora_name": "loras"}
 # ComfyUI's folder_paths.map_legacy treats these two directory names as aliases.
@@ -776,6 +980,11 @@ def _log(line):
         pass
 
 
+def _log_exception(what):
+    """Log the exception being handled, with its type and stack, on one line."""
+    _log("%s: %s" % (what, traceback.format_exc().rstrip().replace("\n", " | ")))
+
+
 def _comfy_reason(value):
     if isinstance(value, dict):
         parts = [str(value.get(name, "")) for name in ("type", "message", "details") if value.get(name)]
@@ -788,11 +997,33 @@ class ComfyAPI:
 
     port is the port, or a callable answering the served ComfyUI's port at
     each request. connect, when given, makes the connection with no
-    argument (tests)."""
-    def __init__(self, running=lambda: True, timeout=30, connect=None, port=COMFY_PORT):
+    argument (tests). connect_events(port), when given, makes the event
+    stream's socket (tests)."""
+    def __init__(self, running=lambda: True, timeout=30, connect=None, port=COMFY_PORT, connect_events=None):
         if not callable(port) and (type(port) is not int or not 0 < port < 65536):
             raise ValueError("backend port")
         self.running, self.timeout, self.port, self.connect = running, timeout, port, connect
+        self.connect_events = connect_events
+
+    def events(self, client_id):
+        """Open ComfyUI's /ws event stream under client_id (ComfyEvents)."""
+        if not self.running():
+            raise ComfyRefusal("unsupported", "backend:not_running")
+        port = self.current_port()
+        try:
+            sock = (self.connect_events(port) if self.connect_events is not None
+                    else socket.create_connection((COMFY_HOST, port), timeout=self.timeout))
+        except OSError as error:
+            raise ComfyEventsEnded("ComfyUI's event stream could not connect: %s" % error) from None
+        try:
+            sock.settimeout(self.timeout)
+            stream = ComfyEvents.open(sock, "%s:%d" % (COMFY_HOST, port), client_id)
+            # The stream ends by ComfyUI's close or by stop(); reads wait for either.
+            sock.settimeout(None)
+            return stream
+        except BaseException:
+            sock.close()
+            raise
 
     def current_port(self):
         port = self.port() if callable(self.port) else self.port
@@ -841,6 +1072,125 @@ class ComfyAPI:
         return status, value
 
 
+# RFC 6455's handshake GUID, and the bound of one event message and of the
+# upgrade answer's head.
+WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+EVENT_BYTES = 16 << 20
+UPGRADE_BYTES = 16 << 10
+
+
+class ComfyEventsEnded(Exception):
+    """ComfyUI's event stream ended or could not open; the message is the cause."""
+
+
+class ComfyEvents:
+    """ComfyUI's /ws event stream: the client side of RFC 6455 over one socket.
+
+    next() answers each text message as JSON. Binary messages (previews) are
+    skipped, a ping is answered with a pong and a close with a close. ComfyUI
+    pushes status to every socket on each queue change."""
+    def __init__(self, sock, buffered=b""):
+        self.sock, self.buffer = sock, bytearray(buffered)
+
+    @classmethod
+    def open(cls, sock, host, client_id):
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        request = ("GET /ws?clientId=%s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                   "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % (_quote(client_id), host, key))
+        head = bytearray()
+        try:
+            sock.sendall(request.encode("ascii"))
+            while b"\r\n\r\n" not in head:
+                if len(head) > UPGRADE_BYTES:
+                    raise ComfyEventsEnded("ComfyUI's upgrade answer exceeds %d bytes" % UPGRADE_BYTES)
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise ComfyEventsEnded("ComfyUI closed the connection during the upgrade")
+                head += chunk
+        except OSError as error:
+            raise ComfyEventsEnded("ComfyUI's event stream upgrade failed: %s" % error) from None
+        head, _, rest = bytes(head).partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        fields = dict((name.strip().lower(), value.strip()) for name, _, value in
+                      (line.partition(":") for line in lines[1:]))
+        accept = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode("ascii")).digest()).decode("ascii")
+        if lines[0].split(" ")[1:2] != ["101"] or fields.get("sec-websocket-accept") != accept:
+            raise ComfyEventsEnded("ComfyUI refused the event stream: %s" % lines[0][:120])
+        return cls(sock, rest)
+
+    def _read(self, count):
+        while len(self.buffer) < count:
+            try:
+                chunk = self.sock.recv(max(65536, count - len(self.buffer)))
+            except OSError as error:
+                raise ComfyEventsEnded("the connection to ComfyUI failed: %s" % error) from None
+            if not chunk:
+                raise ComfyEventsEnded("ComfyUI closed the connection")
+            self.buffer += chunk
+        data = bytes(self.buffer[:count])
+        del self.buffer[:count]
+        return data
+
+    def _send(self, opcode, payload=b""):
+        """One masked control frame (RFC 6455 5.3); control payloads are at most 125 bytes."""
+        mask = os.urandom(4)
+        try:
+            self.sock.sendall(bytes((0x80 | opcode, 0x80 | len(payload))) + mask
+                              + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+        except OSError as error:
+            raise ComfyEventsEnded("the connection to ComfyUI failed: %s" % error) from None
+
+    def next(self):
+        """The next text message as JSON; ComfyEventsEnded once the stream ends."""
+        kind, message = None, bytearray()
+        while True:
+            first, second = self._read(2)
+            if first & 0x70 or second & 0x80:
+                raise ComfyEventsEnded("ComfyUI sent a frame with reserved bits or a mask")
+            fin, opcode, length = first & 0x80, first & 0x0F, second & 0x7F
+            if length >= 126:
+                length = int.from_bytes(self._read(2 if length == 126 else 8), "big")
+            if length > EVENT_BYTES or len(message) + length > EVENT_BYTES:
+                raise ComfyEventsEnded("ComfyUI sent a message over %d bytes" % EVENT_BYTES)
+            payload = self._read(length)
+            if opcode == 0x8:
+                code = int.from_bytes(payload[:2], "big") if len(payload) >= 2 else 1005
+                try:
+                    self._send(0x8, payload[:2])
+                except ComfyEventsEnded:
+                    pass
+                raise ComfyEventsEnded("ComfyUI closed the event stream with code %d" % code)
+            if opcode == 0x9:
+                self._send(0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode in (0x1, 0x2) and kind is None:
+                kind, message = opcode, bytearray(payload)
+            elif opcode == 0x0 and kind is not None:
+                message += payload
+            else:
+                raise ComfyEventsEnded("ComfyUI sent an unexpected frame (opcode %d)" % opcode)
+            if not fin:
+                continue
+            if kind == 0x1:
+                try:
+                    return json.loads(message.decode("utf-8"))
+                except ValueError:
+                    _log("ComfyUI sent an event that is not JSON; it is left out")
+            kind, message = None, bytearray()
+
+    def stop(self):
+        """End the stream from another thread: a read waiting in next() ends."""
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def close(self):
+        self.sock.close()
+
+
 # A command that arrives while ComfyUI starts waits this long for it, the
 # MCP gateway's default follow time, then answers that ComfyUI is starting.
 BACKEND_WAIT_SECONDS = 20
@@ -866,29 +1216,82 @@ BACKEND_REASONS = {
 
 # The phases in which ComfyUI does not serve yet and is on its way.
 STARTING_PHASES = ("verifying", "launching", "loading_custom_nodes", "listening", "already_running")
+# The connector's phase bytes (connector/core_windows.go) and their words.
+PHASES = {"I": "idle", "V": "verifying", "D": "desktop_idle", "L": "launching", "K": "loading_custom_nodes",
+          "W": "listening", "Y": "already_running", "R": "running", "B": "browser_failed", "U": "exit_unknown",
+          "F": "failed", "E": "exited"}
+FINAL_PHASES = ("failed", "exited", "exit_unknown")
+
+
+class BackendState:
+    """The backend phase the connector pushes (serve's on_phase), with the
+    condition every call waiting on it waits on. opening is set once this
+    adapter's open was delivered while the phase read idle; the connector's
+    next pushed phase clears it."""
+
+    def __init__(self, phase="idle"):
+        self.values = {"phase": phase, "integration_ready": False, "graph_status": "waiting", "cause": ""}
+        self.changed = threading.Condition()
+        self.opening = False
+
+    def __getitem__(self, name):
+        return self.values[name]
+
+    def __setitem__(self, name, value):
+        self.update(**{name: value})
+
+    def get(self, name, default=None):
+        return self.values.get(name, default)
+
+    def pop(self, name, default=None):
+        with self.changed:
+            return self.values.pop(name, default)
+
+    def update(self, **fields):
+        with self.changed:
+            self.values.update(fields)
+            if fields.get("phase", "idle") != "idle":
+                self.opening = False
+            self.changed.notify_all()
+
+    def wake(self):
+        """Wake every waiter: ended was set."""
+        with self.changed:
+            self.changed.notify_all()
+
+    def wait(self, done, deadline, ended, clock=time.monotonic):
+        """Wait until done() holds, ended is set or deadline passes; the
+        caller holds changed."""
+        while not done() and not ended.is_set():
+            remaining = deadline - clock()
+            if remaining <= 0:
+                return
+            self.changed.wait(remaining)
 
 
 def backend_ready(state, ended, wait=BACKEND_WAIT_SECONDS, clock=time.monotonic):
     """True when ComfyUI serves commands; a starting backend is awaited up to wait seconds.
 
     Otherwise raises the phase's refusal. browser_failed serves commands: only
-    the browser page failed to open.
+    the browser page failed to open. An idle backend whose open this adapter
+    delivered waits for the connector's next phase. Comfy Desktop without a
+    running install waits for the person.
     """
-    began = clock()
-    deadline = began + wait
-    while True:
+    deadline = clock() + wait
+
+    def settled():
+        phase = state["phase"]
+        return not (phase in STARTING_PHASES or phase == "idle" and state.opening)
+
+    with state.changed:
+        state.wait(settled, deadline, ended, clock)
         phase = state["phase"]
         if phase in ("running", "browser_failed"):
             return True
-        # An open's start reaches the polled phase within a poll interval.
-        # Comfy Desktop without a running install waits for the person.
-        starting = phase in STARTING_PHASES or phase == "idle" and clock() < began + 1
-        if not starting or ended.is_set() or clock() >= deadline:
-            reason = BACKEND_REASONS.get(phase, "backend:not_running")
-            if phase == "failed" and state.get("cause"):
-                reason = "backend:failed: " + state["cause"] + ". Call oa_applications_open for comfyui to start it again"
-            raise ComfyRefusal("unsupported", reason)
-        ended.wait(0.25)
+        reason = BACKEND_REASONS.get(phase, "backend:not_running")
+        if phase == "failed" and state.get("cause"):
+            reason = "backend:failed: " + state["cause"] + ". Call oa_applications_open for comfyui to start it again"
+        raise ComfyRefusal("unsupported", reason)
 
 
 def _quote(path):
@@ -1707,11 +2110,15 @@ class WorkflowCommands:
         self.registry, self.api, self.Refuse = registry, api, refusal_type
         self.output_root, self.ended = output_root, ended or threading.Event()
         self.poll_seconds, self.clock = poll_seconds, clock or time.monotonic
+        # The event streams of following jobs, which the adapter's end stops.
+        self.streams, self.streams_lock, self.watcher = set(), threading.Lock(), None
         # folders(kind) is the person's folder for an output kind (known_folder).
         self.folders = folders if folders is not None else known_folder
         self.jobs = []
         # job.status's records: the newest JOBS_KEPT jobs of this adapter.
         self.status, self.status_lock = collections.OrderedDict(), threading.Lock()
+        # The node pack's set delivery of each workflow.download_models job, by job id.
+        self.sets = {}
         workflow = {"type": "string", "minLength": 1, "maxLength": 300}
         registry.kind("workflow", schema={"type": "object"}, title="ComfyUI workflow")
         registry.kind("job", schema={"type": "object"}, title="ComfyUI job")
@@ -1748,6 +2155,12 @@ class WorkflowCommands:
             title="Read a job",
             description="Read a ComfyUI job's state, per-model download progress when available, or outputs "
                         "with kind, name, digest, size, media type and a path under Pictures, Videos or Music.")
+        registry.command("job.cancel", self.job_cancel, "commit", input_schema={
+            "type": "object", "properties": {"job": {"type": "string", "minLength": 1, "maxLength": 64}},
+            "required": ["job"], "additionalProperties": False},
+            title="Cancel a job",
+            description="Cancel a workflow.download_models job: OpenAbstractions cancels the downloads of its model "
+                        "set, and none of its models is placed in ComfyUI's folders.")
         self.context = registry.context("workflows", lambda: ([], {}), title="ComfyUI workflows")
 
     def _refuse(self, error):
@@ -1818,14 +2231,18 @@ class WorkflowCommands:
             raise self.Refuse("invalid", "workflow:format") from None
         return self.follow_prompts(call, [prompt_id], name, used)
 
-    def _start(self, call, target, args, record):
+    def _start(self, call, target, args, record, cancellable=False):
         """Start the call's job, record it for job.status and run target on a
-        worker: target(job, *args)."""
+        worker: target(job, *args). A cancellable job is one job.cancel can
+        cancel from its start."""
         job = call.context.start_job()
         with self.status_lock:
             self.status[job.id] = dict(record, job=job.id, state="queued")
+            if cancellable:
+                self.sets[job.id] = None
             while len(self.status) > JOBS_KEPT:
-                self.status.popitem(last=False)
+                gone, _ = self.status.popitem(last=False)
+                self.sets.pop(gone, None)
         worker = threading.Thread(target=target, args=(job, *args), name="comfy-workflow-job", daemon=True)
         self.jobs = [thread for thread in self.jobs if thread.is_alive()]
         self.jobs.append(worker)
@@ -1851,6 +2268,38 @@ class WorkflowCommands:
         if record is None:
             raise self.Refuse("not_found", "No ComfyUI job %s since ComfyUI's integration started" % job[:64])
         return record
+
+    def job_cancel(self, call):
+        """job.cancel: cancel a workflow.download_models job's model set while
+        OA still downloads it, including after the job's wait ended. A job whose
+        models go one by one, or another kind of job, has nothing this command
+        cancels."""
+        job = call.arguments["job"]
+        with self.status_lock:
+            record = self.status.get(job)
+            state = record.get("state") if record is not None else None
+            cancellable, token = job in self.sets, self.sets.get(job)
+            if record is not None and state not in ("done", "failed") and cancellable and token is None:
+                # The set is not posted yet; its delivery cancels it once it is.
+                self.sets[job] = token = CANCEL_PENDING
+                return {"job": job, "outcome": "requested"}
+        if record is None:
+            raise self.Refuse("not_found", "No ComfyUI job %s since ComfyUI's integration started" % job[:64])
+        if token == CANCEL_PENDING:
+            return {"job": job, "outcome": "requested"}
+        if not token:
+            if state in ("done", "failed"):
+                return {"job": job, "outcome": "already_terminal"}
+            raise self.Refuse("unsupported", "job:not_cancellable")
+        # A job whose wait ended reads done while OA keeps downloading its set;
+        # the node pack decides whether the set's downloads still run.
+        try:
+            outcome = self.cancel(job)
+        except ComfyRefusal as error:
+            raise self._refuse(error) from None
+        if outcome not in ("requested", "already_terminal"):
+            raise self.Refuse("unsupported", "job:cancel_%s" % str(outcome)[:32])
+        return {"job": job, "outcome": outcome}
 
     def _present(self, directory, cache):
         """The file names ComfyUI lists in one model folder, or None when it lists none."""
@@ -1878,7 +2327,8 @@ class WorkflowCommands:
                 rows.append({"name": model["name"], "directory": model["directory"], "state": "present"})
             else:
                 missing.append(model)
-        return self._start(call, self._deliver, (name, rows, missing), {"workflow": name, "models": rows.copy()})
+        return self._start(call, self._deliver, (name, rows, missing), {"workflow": name, "models": rows.copy()},
+                           cancellable=len(missing) >= 2)
 
     def _deliver_one(self, model, deadline, observe):
         """One model through the node pack's route: (state, detail).
@@ -1910,9 +2360,94 @@ class WorkflowCommands:
             state = state if state in MODEL_STATES else "failed"
             return state, str(found.get("error", "") if isinstance(found, dict) else "")
 
+    def _deliver_set(self, job, missing, deadline):
+        """Every missing model through the node pack's set route, as one OA
+        download group whose first download is the others' parent: OA shows no
+        model complete until every one is, the node pack publishes them into
+        ComfyUI's folders together, and cancel(job) cancels them all. Returns
+        one row per model, or None when this node pack has no set route."""
+        def cancelled():
+            return [{"name": m["name"], "directory": m["directory"], "state": "cancelled",
+                     "error": "comfyui:model_download_cancelled"} for m in missing]
+        with self.status_lock:
+            if self.sets.get(job.id) == CANCEL_PENDING:
+                return cancelled()
+        body = [{key: model[key] for key in ("url", "name", "directory", "hash", "hash_type") if key in model}
+                for model in missing]
+        try:
+            status, answer = self.api.json("POST", MODEL_SET_ROUTE, {"models": body}, same_origin=True,
+                                           missing="comfyui:model_set_unavailable")
+        except ComfyRefusal as error:
+            if error.reason == "comfyui:model_set_unavailable":
+                with self.status_lock:
+                    pending = self.sets.pop(job.id, None) == CANCEL_PENDING
+                return cancelled() if pending else None
+            raise
+        outcome = answer.get("outcome") if isinstance(answer, dict) else None
+        if outcome == "present":
+            return [{"name": m["name"], "directory": m["directory"], "state": "present"} for m in missing]
+        if status != 200 or outcome != "accepted" or not isinstance(answer.get("id"), str):
+            detail = str(answer.get("error", "not taken") if isinstance(answer, dict) else "not taken")
+            _log("model set refused: %s" % detail[:512])
+            return [{"name": m["name"], "directory": m["directory"], "state": "refused",
+                     "error": "comfyui:model_download_refused"} for m in missing]
+        token = answer["id"]
+        with self.status_lock:
+            pending = self.sets.get(job.id) == CANCEL_PENDING
+            self.sets[job.id] = token
+        if pending:
+            self.cancel(job.id)
+        path = MODEL_DOWNLOAD_ROUTE + "/" + _quote(token)
+        found = {}
+        while True:
+            if self.ended.wait(self.poll_seconds) or self.clock() >= deadline:
+                state, found = "waiting", {}
+                break
+            _, found = self.api.json("GET", path, missing="comfyui:model_download_lost", same_origin=True)
+            state = found.get("state") if isinstance(found, dict) else None
+            if state != "running":
+                break
+            progress = {"state": "running"}
+            done, total = found.get("bytes_done"), found.get("bytes_total")
+            if type(done) is int and type(total) is int and done >= 0 and total > 0:
+                progress.update(bytes_done=done, bytes_total=total, percent=min(100, 100 * done // total))
+            self._note(job, **progress)
+        state = state if state in MODEL_STATES else "failed"
+        rows = []
+        listed = {row.get("name"): row for row in (found.get("models") or ()) if isinstance(row, dict)}
+        for model in missing:
+            row = {"name": model["name"], "directory": model["directory"], "state": state}
+            if state == "complete" and listed.get(model["name"], {}).get("state") in ("present", "supplied"):
+                row["state"] = "present"
+            if row["state"] not in ("present", "complete"):
+                row["error"] = "comfyui:model_download_" + state
+            rows.append(row)
+        if state not in ("present", "complete") and found.get("error"):
+            _log("model set %s: %s" % (state, str(found["error"])[:512]))
+        return rows
+
+    def cancel(self, job_id):
+        """Cancel a workflow.download_models job's model set: the node pack
+        cancels the OA download group's first download, which ends every
+        download of the set (abstraction-job JOB-Y9). Returns the node pack's
+        cancellation outcome, or None when the job has no set."""
+        with self.status_lock:
+            token = self.sets.get(job_id)
+        if token is None or token == CANCEL_PENDING:
+            return None
+        _, answer = self.api.json("POST", MODEL_DOWNLOAD_ROUTE + "/" + _quote(token) + "/cancel", {},
+                                  same_origin=True, missing="comfyui:model_download_lost")
+        outcome = answer.get("outcome") if isinstance(answer, dict) else None
+        _log("model set of job %s cancelled: %s" % (job_id[:64], outcome))
+        return outcome
+
     def _deliver(self, job, name, rows, missing):
         deadline = self.clock() + JOB_SECONDS
         try:
+            delivered = self._deliver_set(job, missing, deadline) if len(missing) >= 2 else None
+            if delivered is not None:
+                rows.extend(delivered)
+                missing = []
             for model in missing:
                 row = {"name": model["name"], "directory": model["directory"], "state": "running"}
 
@@ -1937,7 +2472,7 @@ class WorkflowCommands:
                         _log("model download %s %s: %s" % (model["name"], state, detail[:512]))
                 rows.append(row)
                 self._note(job, models=rows.copy())
-            failed = [row["name"] for row in rows if row["state"] in ("unavailable", "failed", "refused")]
+            failed = [row["name"] for row in rows if row["state"] in ("unavailable", "failed", "refused", "cancelled")]
             self._note(job, models=rows)
             if failed:
                 self._fail(job, ("comfyui:model_download_failed: " + ", ".join(failed))[:512])
@@ -1947,6 +2482,7 @@ class WorkflowCommands:
         except ComfyRefusal as error:
             self._fail(job, error.reason)
         except Exception:
+            _log_exception("workflow delivery failed")
             self._fail(job, "internal")
 
     def _fail(self, job, reason):
@@ -1954,18 +2490,64 @@ class WorkflowCommands:
         try:
             job.fail(reason)
         except Exception:
-            pass
+            _log_exception("job failure could not be recorded")
+
+    def _watch(self, events):
+        """Keep events stoppable by the adapter's end, which stops every stream."""
+        with self.streams_lock:
+            self.streams.add(events)
+            if self.watcher is None:
+                self.watcher = threading.Thread(target=self._stop_streams, name="comfy-events-end", daemon=True)
+                self.watcher.start()
+        if self.ended.is_set():
+            events.stop()
+        return events
+
+    def _stop_streams(self):
+        self.ended.wait()
+        with self.streams_lock:
+            for events in list(self.streams):
+                events.stop()
+
+    def _prompt(self, prompt_id):
+        """The prompt's history entry once it ended, else whether ComfyUI
+        holds it: ("ended", entry), ("running"|"queued", None) or ("lost", None).
+        The queue is read first: ComfyUI removes a prompt from its queue and
+        records its history in one step, so a prompt missing from both is lost."""
+        _, queue = self.api.json("GET", "/api/queue")
+        _, history = self.api.json("GET", "/api/history/" + _quote(prompt_id))
+        entry = history.get(prompt_id) if isinstance(history, dict) else None
+        if isinstance(entry, dict):
+            return "ended", entry
+        held = lambda rows: any(isinstance(row, list) and len(row) > 1 and row[1] == prompt_id for row in rows or ())
+        if held(queue.get("queue_running")):
+            return "running", None
+        if held(queue.get("queue_pending")):
+            return "queued", None
+        return "lost", None
 
     def _follow(self, job, prompts, name, used):
-        deadline, missing, outputs, routes = self.clock() + JOB_SECONDS, 0, [], []
-        waiting = list(prompts)
+        """Follow the prompts to their outputs on ComfyUI's status pushes.
+
+        The adapter's own /ws stream carries the status ComfyUI sends every
+        socket on each queue change; a prompt the page queued sends its
+        execution events to the page's socket alone. Each status reads the
+        first waiting prompt's queue place and history."""
+        outputs, routes, waiting, events = [], [], list(prompts), None
         try:
-            while waiting and not self.ended.is_set() and self.clock() < deadline:
+            try:
+                events = self._watch(self.api.events("oa-follow-" + uuid.uuid4().hex))
+            except ComfyEventsEnded as error:
+                self._fail(job, ("comfyui:events_unavailable: " + str(error))[:512])
+                return
+            while waiting:
+                if self.ended.is_set():
+                    self._fail(job, "backend:stopped")
+                    return
                 prompt_id = waiting[0]
-                _, history = self.api.json("GET", "/api/history/" + _quote(prompt_id))
-                entry = history.get(prompt_id) if isinstance(history, dict) else None
-                status = (entry or {}).get("status") or {}
-                if entry is not None and (status.get("completed") or status.get("status_str") in ("success", "error")):
+                state, entry = self._prompt(prompt_id)
+                if state == "ended":
+                    status = entry.get("status") if isinstance(entry.get("status"), dict) else {}
                     if status.get("status_str") == "error":
                         message = "execution_error"
                         for kind, detail in status.get("messages") or ():
@@ -1981,24 +2563,21 @@ class WorkflowCommands:
                             _log("output %s unreadable: %s" % (os.path.basename(path), error))
                     routes += oa_routes(entry)
                     waiting.pop(0)
-                    missing = 0
                     self._note(job, outputs=outputs)
                     continue
-                _, queue = self.api.json("GET", "/api/queue")
-                running = any(isinstance(row, list) and len(row) > 1 and row[1] == prompt_id
-                              for row in queue.get("queue_running") or ())
-                queued = running or any(isinstance(row, list) and len(row) > 1 and row[1] == prompt_id
-                                        for row in queue.get("queue_pending") or ())
-                if running:
-                    self._note(job, state="running")
-                missing = 0 if queued or entry is not None else missing + 1
-                if missing >= 5:
+                if state == "lost":
                     self._fail(job, "comfyui:prompt_lost")
                     return
-                self.ended.wait(self.poll_seconds)
-            if waiting:
-                self._fail(job, "backend:stopped" if self.ended.is_set() else "bound:job_seconds")
-                return
+                if state == "running":
+                    self._note(job, state="running")
+                try:
+                    message = events.next()
+                    while not (isinstance(message, dict) and message.get("type") == "status"):
+                        message = events.next()
+                except ComfyEventsEnded as error:
+                    self._fail(job, "backend:stopped" if self.ended.is_set()
+                               else ("comfyui:events_lost: " + str(error))[:512])
+                    return
             effects = {"workflow": name, "prompts": list(prompts), "outputs": outputs}
             if used is not None:
                 effects["inputs"] = used
@@ -2009,7 +2588,13 @@ class WorkflowCommands:
         except ComfyRefusal as error:
             self._fail(job, error.reason)
         except Exception:
+            _log_exception("workflow job follow failed")
             self._fail(job, "internal")
+        finally:
+            if events is not None:
+                with self.streams_lock:
+                    self.streams.discard(events)
+                events.close()
 
     def close(self):
         if not self.context.closed:
@@ -2035,6 +2620,291 @@ START_FAILURE_REASONS = {
 }
 
 
+# The node pack's route that answers the folders this ComfyUI's folder_paths
+# registers (oa_model_files.configured_folders).
+MODEL_FOLDERS_ROUTE = "/openabstractions/model_folders"
+MODEL_FOLDERS_LIMIT = 1024
+MODEL_FOLDERS_ANSWER = 1 << 20
+# The phases in which ComfyUI's server reads no model file: it has not started,
+# or it ended.
+MODEL_FOLDERS_IDLE = ("idle", "verifying", "desktop_idle", "failed", "exited")
+MODEL_FOLDERS_SCHEMA = {"type": "object", "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 4096}},
+                        "required": ["path"], "additionalProperties": False}
+
+
+class ModelFolders:
+    """The model_folders kind and context: the folders this ComfyUI reads model
+    files from by path, one entity each with its absolute path (architect
+    ruling 2026-11-24 item 49.4). OpenAbstractions reads them through app_read
+    before it removes one of its own model files, and parses no file of
+    ComfyUI's.
+
+    While ComfyUI serves, the folders are the ones ComfyUI's own folder_paths
+    registers, its models tree and every extra_model_paths folder included,
+    read once each time it starts serving. While it has not started or has
+    ended, there are none. In every other phase, before the first phase, when
+    the read fails, and until the commit holding the folders succeeded, the
+    context reads unavailable, and OpenAbstractions then counts every file as
+    read."""
+
+    def __init__(self, registry, api, commit=lambda: True):
+        self.api, self.lock, self.generation = api, threading.Lock(), 0
+        # Unknown until the first phase is published.
+        self.folders, self._known = (), False
+        # commit() says whether a change may still be published.
+        self.may_commit = commit
+        registry.kind("model_folders", schema=MODEL_FOLDERS_SCHEMA, title="ComfyUI model folders")
+        self.context = registry.context("model_folders", self._read_state, title="ComfyUI model folders")
+        registry.native_model_folders = self
+
+    def known(self):
+        with self.lock:
+            return self._known
+
+    def _read_state(self):
+        with self.lock:
+            folders = self.folders
+        return [{"id": "folder-%d" % index, "kind": "model_folders",
+                 "label": _label(os.path.basename(os.path.normpath(path)) or path), "properties": {"path": path}}
+                for index, path in enumerate(folders, 1)], {}
+
+    def _publish(self, generation, folders, known):
+        """Publish folders for generation; they read as known only once the
+        commit holding them succeeded and no newer phase replaced them."""
+        with self.lock:
+            if generation != self.generation:
+                return False
+            self.folders, self._known = folders, False
+        try:
+            if not self.may_commit() or self.context.closed:
+                return False
+            self.context.commit()
+        except Exception as error:  # the context closed, or the core refused the entities
+            _log("ComfyUI's model folders were not published: %r" % error)
+            return False
+        with self.lock:
+            if generation != self.generation:
+                return False
+            self._known = known
+        return True
+
+    def follow(self, phase, start=None):
+        """A new backend phase. Serving phases read the folders on a thread of
+        their own (start, a callable taking the read, for tests)."""
+        with self.lock:
+            self.generation += 1
+            generation = self.generation
+        self._publish(generation, (), phase in MODEL_FOLDERS_IDLE)
+        if phase in ("running", "browser_failed"):
+            read = lambda: self.refresh(generation)
+            if start is None:
+                threading.Thread(target=read, name="comfy-model-folders", daemon=True).start()
+            else:
+                start(read)
+
+    def refresh(self, generation):
+        """Read the served ComfyUI's folders; a failure leaves them unknown."""
+        try:
+            _, answer = self.api.json("GET", MODEL_FOLDERS_ROUTE, limit=MODEL_FOLDERS_ANSWER, same_origin=True,
+                                      missing="comfyui:model_folders_route")
+            folders = answer.get("folders") if isinstance(answer, dict) else None
+            if (not isinstance(folders, list) or len(folders) > MODEL_FOLDERS_LIMIT
+                    or not all(isinstance(path, str) and 0 < len(path) <= 4096 and os.path.isabs(path) for path in folders)):
+                raise ValueError("the answer names no list of absolute folders")
+        except ComfyRefusal as error:
+            _log("ComfyUI's model folders are unknown: %s" % error.reason)
+            return False
+        except Exception as error:  # any other failure leaves them unknown too
+            _log("ComfyUI's model folders are unknown: %r" % error)
+            return False
+        distinct = []
+        for path in folders:
+            if path not in distinct:
+                distinct.append(path)
+        return self._publish(generation, tuple(distinct), True)
+
+    def close(self):
+        if not self.context.closed:
+            self.context.close()
+
+
+# The integration maintenance this helper offers in OA's Panel (architect
+# ruling 2026-11-28 adopters-declared-only 1.2 and 1.3): the contexts
+# integration (installed, connected, update ready, restart needed) and hosts
+# (one host entity per ComfyUI copy found), and the commands host.connect,
+# host.use, host.add and integration.undo. The connector decides each call
+# with the person's own file access (connector/integration_windows.go); this
+# adapter forwards it over the control channel with the call's by_person mark.
+FACT_SCHEMA = {"type": "object", "properties": {"value": {"type": "string"}, "on": {"type": "boolean"}},
+               "required": ["value", "on"], "additionalProperties": False}
+HOST_SCHEMA = {"type": "object", "properties": {"kind": {"type": "string"}, "folder": {"type": "string"},
+               "connected": {"type": "boolean"}, "marked": {"type": "boolean"}},
+               "required": ["kind", "folder", "connected", "marked"], "additionalProperties": False}
+HOST_INPUT = {"type": "object", "properties": {"host": {"type": "string", "minLength": 1, "maxLength": 64}},
+              "required": ["host"], "additionalProperties": False}
+FOLDER_INPUT = {"type": "object", "properties": {"folder": {"type": "string", "minLength": 1, "maxLength": 1024}},
+                "required": ["folder"], "additionalProperties": False}
+EMPTY_INPUT = {"type": "object", "properties": {}, "additionalProperties": False}
+HOST_KINDS = {"portable": "Portable ComfyUI", "folder": "ComfyUI folder", "desktop": "ComfyUI Desktop",
+              "comfy-desktop": "Comfy Desktop"}
+HOST_ID = re.compile(r"host-[0-9a-f]{16}\Z")
+FACT_IDS = ("installed", "connected", "update", "restart", "move")
+MAX_HOSTS = 32
+# The control channel's M frame bounds (connector/core_windows.go).
+MAINTENANCE_REQUEST = 8192
+MAINTENANCE_ANSWER = 256 << 10
+# How often the helper reads the copies again while it runs.
+INTEGRATION_REFRESH_SECONDS = 30
+# A command's outcomes the connector may answer besides applied: the five
+# application outcome words and unknown, each beside an app: reason (FAC-M11).
+# unavailable belongs to the runtime, so Undo while it is off is unsupported.
+INTEGRATION_REFUSALS = ("invalid", "not_found", "conflict", "unsupported", "exhausted", "unknown")
+# A change answers accepted with a ticket; its result is read every
+# INTEGRATION_POLL_SECONDS, each read holding the control channel briefly,
+# for at most INTEGRATION_CHANGE_SECONDS (the connector's own bound is five
+# minutes).
+INTEGRATION_POLL_SECONDS = 0.2
+INTEGRATION_CHANGE_SECONDS = 330
+TICKET = re.compile(r"[0-9]{1,18}\Z")
+
+
+class Integration:
+    """The integration and hosts contexts and their four commands. maintain
+    sends one request to the connector and answers its reply; it raises
+    OSError when the control channel is gone."""
+
+    def __init__(self, registry, maintain, refusal_type, commit=lambda: True, refresh=INTEGRATION_REFRESH_SECONDS,
+                 poll=INTEGRATION_POLL_SECONDS, clock=time.monotonic):
+        self.maintain, self.Refuse, self.may_commit = maintain, refusal_type, commit
+        self.poll, self.clock = poll, clock
+        self.lock = threading.Lock()
+        self.hosts, self.facts = [], []
+        self.ended = threading.Event()
+        self._take(self._ask({"op": "state"}, quiet=True))
+        # integration.undo is a command on the kind integration, one entity
+        # per fact of the integration context.
+        registry.kind("integration", schema=FACT_SCHEMA, title="ComfyUI integration")
+        registry.kind("host", schema=HOST_SCHEMA, title="ComfyUI copy")
+        self.integration = registry.context("integration", self._read_facts, title="ComfyUI integration")
+        self.hosts_context = registry.context("hosts", self._read_hosts, title="ComfyUI copies")
+        registry.command("host.connect", self.connect, "commit", input_schema=HOST_INPUT, targets=["host"], title="Connect",
+                         description="Connect this ComfyUI copy on the person's call")
+        registry.command("host.use", self.use, "commit", input_schema=HOST_INPUT, targets=["host"], title="Use",
+                         description="Register this connected ComfyUI copy as the one OpenAbstractions opens")
+        registry.command("host.add", self.add, "edit", input_schema=FOLDER_INPUT, title="Add a ComfyUI folder",
+                         description="Add a portable ComfyUI's folder to the copies listed")
+        registry.command("integration.undo", self.undo, "commit", input_schema=EMPTY_INPUT, title="Undo the update",
+                         description="Unavailable in this version")
+        if refresh:
+            threading.Thread(target=self._follow, args=(refresh,), name="comfy-integration", daemon=True).start()
+
+    def _ask(self, request, quiet=False):
+        try:
+            answer = self.maintain(request)
+        except Exception as error:  # the channel failed, or a connector without M answered
+            if not quiet:
+                _log("ComfyUI's integration %s is unavailable: %r" % (request.get("op"), error))
+            return None
+        return answer if isinstance(answer, dict) else None
+
+    def _take(self, answer):
+        """Keep the copies and facts an answer carries; False when they did
+        not change or the answer carries none in its shape."""
+        if answer is None:
+            return False
+        hosts, facts = answer.get("hosts"), answer.get("facts")
+        if not isinstance(hosts, list) or not isinstance(facts, list) or len(hosts) > MAX_HOSTS:
+            return False
+        rows = []
+        for host in hosts:
+            if (not isinstance(host, dict) or not isinstance(host.get("id"), str) or not HOST_ID.match(host["id"])
+                    or host.get("kind") not in HOST_KINDS or not isinstance(host.get("folder"), str)
+                    or not isinstance(host.get("connected"), bool) or not isinstance(host.get("marked"), bool)):
+                continue
+            rows.append({"id": host["id"], "kind": "host",
+                         "label": _label("%s: %s" % (HOST_KINDS[host["kind"]], host["folder"])),
+                         "properties": {"kind": host["kind"], "folder": _text(host["folder"], 4096)[0],
+                                        "connected": host["connected"], "marked": host["marked"]}})
+        known = []
+        for row in facts:
+            if (isinstance(row, dict) and row.get("id") in FACT_IDS and isinstance(row.get("label"), str)
+                    and isinstance(row.get("value"), str) and isinstance(row.get("on"), bool)):
+                known.append({"id": row["id"], "kind": "integration", "label": _label(row["label"]),
+                              "properties": {"value": _text(row["value"], 1024)[0], "on": row["on"]}})
+        with self.lock:
+            changed = (rows, known) != (self.hosts, self.facts)
+            self.hosts, self.facts = rows, known
+        return changed
+
+    def _read_facts(self):
+        with self.lock:
+            return list(self.facts), {}
+
+    def _read_hosts(self):
+        with self.lock:
+            return list(self.hosts), {}
+
+    def _commit(self):
+        if not self.may_commit():
+            return
+        for context in (self.integration, self.hosts_context):
+            try:
+                if not context.closed:
+                    context.commit()
+            except Exception as error:  # the context closed, or the core refused the entities
+                _log("ComfyUI's integration state was not published: %r" % error)
+
+    def _follow(self, seconds):
+        while not self.ended.wait(seconds):
+            if self._take(self._ask({"op": "state"}, quiet=True)):
+                self._commit()
+
+    def _call(self, request):
+        answer = self._ask(request)
+        # A change runs in the connector; its result is read with short
+        # requests, so Stop and the other control requests pass between them.
+        deadline = self.clock() + INTEGRATION_CHANGE_SECONDS
+        while answer is not None and answer.get("outcome") == "accepted":
+            ticket = answer.get("ticket")
+            if not isinstance(ticket, str) or not TICKET.match(ticket) or self.clock() > deadline or self.ended.wait(self.poll):
+                answer = None
+                break
+            answer = self._ask({"op": "result", "ticket": ticket})
+        if answer is None:
+            raise self.Refuse("unknown", "app:connector", "OpenAbstractions lost its connection to ComfyUI's connector.")
+        if self._take(answer):
+            # The call's own context takes its projection when the call
+            # completes; the other one commits beside it.
+            threading.Thread(target=self._commit, name="comfy-integration-commit", daemon=True).start()
+        outcome = answer.get("outcome")
+        if outcome == "applied":
+            effects = answer.get("effects")
+            return effects if isinstance(effects, dict) else {}
+        reason = answer.get("reason") if isinstance(answer.get("reason"), str) else ""
+        detail = answer.get("detail") if isinstance(answer.get("detail"), str) else ""
+        if outcome not in INTEGRATION_REFUSALS or not reason.startswith("app:"):
+            outcome, reason, detail = "unknown", "app:connector", ""
+        raise self.Refuse(outcome, reason, detail)
+
+    def connect(self, call):
+        return self._call({"op": "connect", "host": call.arguments["host"], "by_person": call.by_person is True})
+
+    def use(self, call):
+        return self._call({"op": "use", "host": call.arguments["host"]})
+
+    def add(self, call):
+        return self._call({"op": "add", "folder": call.arguments["folder"], "by_person": call.by_person is True})
+
+    def undo(self, call):
+        return self._call({"op": "undo", "by_person": call.by_person is True})
+
+    def close(self):
+        self.ended.set()
+        for context in (self.integration, self.hosts_context):
+            if not context.closed:
+                context.close()
+
+
 class Control:
     def __init__(self, incoming, outgoing):
         self.incoming, self.outgoing = incoming, outgoing
@@ -2054,7 +2924,7 @@ class Control:
             raise OSError("native control channel retired")
 
     def request(self, operation):
-        if operation not in (b"O", b"P", b"C", b"R", b"G", b"S"):
+        if operation not in (b"O", b"P", b"C", b"R", b"G", b"S", b"H", b"E"):
             raise ValueError("foreign native operation")
         with self.lock:
             self._available()
@@ -2085,6 +2955,29 @@ class Control:
                 value = json.loads(raw)
                 cause = value.get("cause") if isinstance(value, dict) else None
                 return START_FAILURE_REASONS.get(cause, "") if isinstance(cause, str) else ""
+            except (OSError, ValueError):
+                self._retire()
+                raise OSError("native control channel failed") from None
+
+    def maintain(self, request, read_frame, write_frame):
+        """One integration maintenance request (M) and the connector's
+        answer, a JSON object."""
+        body = json.dumps(request, separators=(",", ":")).encode("utf-8")
+        if len(body) > MAINTENANCE_REQUEST:
+            raise ValueError("maintenance request too large")
+        with self.lock:
+            self._available()
+            try:
+                self.outgoing.write(b"M")
+                write_frame(self.outgoing.write, body, MAINTENANCE_REQUEST)
+                self.outgoing.flush()
+                raw = read_frame(self.incoming.read, MAINTENANCE_ANSWER)
+                if raw is None:
+                    raise OSError("native control channel ended")
+                value = json.loads(raw)
+                if not isinstance(value, dict):
+                    raise ValueError("native maintenance shape")
+                return value
             except (OSError, ValueError):
                 self._retire()
                 raise OSError("native control channel failed") from None
@@ -2146,10 +3039,11 @@ OPEN_FAILED = {
 }
 
 
-def open_handler(control, result_type, outcomes, phase=None, ended=None, wait=None, clock=time.monotonic, cause=None):
+def open_handler(control, result_type, outcomes, state=None, ended=None, wait=None, clock=time.monotonic):
     """The open verb: delivered to the connector, then applied once ComfyUI
-    serves commands. phase reads the polled backend phase; without it an
-    accepted delivery is applied at once."""
+    serves commands. state is the BackendState the connector pushes; without
+    it an accepted delivery is applied at once."""
+    ended = threading.Event() if ended is None else ended
 
     def activate(raw):
         # Shared Server validates the declared schema before this handler.
@@ -2160,24 +3054,29 @@ def open_handler(control, result_type, outcomes, phase=None, ended=None, wait=No
             answer = control.request(b"O")
         except (OSError, ValueError):
             return result_type(outcome=outcomes.UNAVAILABLE, reason="OpenAbstractions lost its connection to ComfyUI")
-        if answer != b"A" and (phase is None or phase() not in OPEN_FAILED):
+        if answer != b"A" and (state is None or state["phase"] not in OPEN_FAILED):
             return result_type(outcome=outcomes.UNAVAILABLE, reason="ComfyUI could not be started")
-        if phase is None:
+        if state is None:
             return result_type(outcome=outcomes.APPLIED, reason="")
         deadline = clock() + (OPEN_READY_SECONDS if wait is None else wait)
-        while True:
-            current = phase()
-            if current in ("running", "browser_failed"):
-                return result_type(outcome=outcomes.APPLIED, reason="")
-            if current in OPEN_FAILED:
-                why = cause() if cause is not None and current == "failed" else ""
-                return result_type(outcome=outcomes.UNAVAILABLE, reason=why or OPEN_FAILED[current])
-            if current == "desktop_idle" or clock() >= deadline or (ended is not None and ended.is_set()):
-                return result_type(outcome=outcomes.REFUSED, reason=OPEN_NOT_READY.get(current, OPEN_NOT_READY["idle"]))
-            if ended is not None:
-                ended.wait(0.25)
-            else:
-                time.sleep(0.25)
+
+        def settled():
+            current = state["phase"]
+            return current not in STARTING_PHASES and not (current == "idle" and state.opening)
+
+        with state.changed:
+            if answer == b"A" and state["phase"] == "idle":
+                # The connector moved to starting before it answered; its
+                # push of that phase follows on the graph pipe.
+                state.opening = True
+            state.wait(settled, deadline, ended, clock)
+            current, cause = state["phase"], state.get("cause", "")
+        if current in ("running", "browser_failed"):
+            return result_type(outcome=outcomes.APPLIED, reason="")
+        if current in OPEN_FAILED:
+            why = cause if current == "failed" else ""
+            return result_type(outcome=outcomes.UNAVAILABLE, reason=why or OPEN_FAILED[current])
+        return result_type(outcome=outcomes.REFUSED, reason=OPEN_NOT_READY.get(current, OPEN_NOT_READY["idle"]))
     return activate
 
 
@@ -2195,8 +3094,11 @@ def serve(instance, control_read, control_write, stdin, stdout, manifest, graph_
     ended = threading.Event()
     mediation_ended = threading.Event()
     def agent_stop(call):
+        # The gateway marks the person's Stop in OA's Panel (Call.by_person);
+        # it skips the in-use refusal and still drains the queue (H).
+        operation = b"H" if call.by_person is True else b"S"
         try:
-            outcome = control.request(b"S")
+            outcome = control.request(operation)
         except (OSError, ValueError):
             outcome = b"T"
         if outcome == b"P":
@@ -2213,10 +3115,49 @@ def serve(instance, control_read, control_write, stdin, stdout, manifest, graph_
             known = False
         if known: ended.set()
         return known
+    state = BackendState()
+    # calls counts the MCP calls in flight: requests read, not yet answered.
+    calls = [0]
+    def on_phase(message):
+        """Take one phase the connector pushed; None once its pipe ended."""
+        if message is None:
+            if state["phase"] not in FINAL_PHASES:
+                _log("the connector ended its phase pipe before ComfyUI's start ended")
+                ended.set()
+                state.wake()
+            return
+        phase = PHASES[message["phase"]]
+        fields = {"phase": phase, "cause": "", "graph_status": graph.status_text()}
+        if phase == "failed":
+            fields["cause"] = START_FAILURE_REASONS.get(message["cause"], "")
+        elif phase == "desktop_idle":
+            fields["cause"] = OPEN_NOT_READY["desktop_idle"]
+        if phase not in ("running", "browser_failed"):
+            state.pop("served", None)
+        state.update(**fields)
+        if folders_phase[0] != phase:
+            folders_phase[0] = phase
+            model_folders.follow(phase)
+        if not mediation_ended.is_set():
+            context.commit()
+        if phase in FINAL_PHASES:
+            if mediation_ended.is_set():
+                ended.set()
+                state.wake()
+            threading.Thread(target=answered_then_end, daemon=True).start()
+    def answered_then_end():
+        # The host ends once every call in flight read the final phase and
+        # was answered.
+        with state.changed:
+            while calls[0] and not ended.is_set():
+                state.changed.wait()
+        try:
+            control.request(b"E")
+        except (OSError, ValueError):
+            pass
     graph = GraphSession(registry, graph_read, graph_write, read_frame_from, write_frame_to, Refuse,
                          shutdown=shutdown,arm_ack=lambda message:control.acknowledge_arm(message,write_frame_to),
-                         show_page=lambda: control.request(b"G") == b"A")
-    state = {"phase": "idle", "integration_ready": False, "graph_status":"waiting", "cause": ""}
+                         show_page=lambda: control.request(b"G") == b"A", phase=on_phase)
     projected = ("phase", "integration_ready", "graph_status", "cause")
     registry.kind("backend", schema={"type":"object","properties":{
         "phase":{"type":"string"},"integration_ready":{"type":"boolean"},"graph_status":{"type":"string"},
@@ -2242,51 +3183,21 @@ def serve(instance, control_read, control_write, stdin, stdout, manifest, graph_
             if value.get("port"):
                 state["served"] = value
         return value
-    workflows = WorkflowCommands(registry, ComfyAPI(running=lambda: backend_ready(state, ended),
-                                                    port=lambda: served().get("port")), Refuse,
+    api = ComfyAPI(running=lambda: backend_ready(state, ended), port=lambda: served().get("port"))
+    workflows = WorkflowCommands(registry, api, Refuse,
                                  output_root=lambda: str(served().get("output") or ""), ended=ended)
+    model_folders = ModelFolders(registry, api, commit=lambda: not mediation_ended.is_set())
+    integration = Integration(registry, lambda request: control.maintain(request, read_frame_from, write_frame_to), Refuse,
+                              commit=lambda: not mediation_ended.is_set())
+    # The phase model_folders last followed; the first answer is always new.
+    folders_phase = [None]
     graph.follow = workflows.follow_prompts
-    def start_cause():
-        try:
-            return control.cause(read_frame_from)
-        except OSError:
-            return ""
-    def poll():
-        phases = {b"I":"idle", b"V":"verifying", b"D":"desktop_idle", b"L":"launching", b"K":"loading_custom_nodes",
-                  b"W":"listening", b"Y":"already_running", b"R":"running", b"B":"browser_failed", b"U":"exit_unknown",
-                  b"F":"failed", b"E":"exited"}
-        while not ended.is_set():
-            try:
-                answer = control.request(b"P")
-                if answer not in phases:
-                    ended.set()
-                    return
-                if answer == b"F" and state["phase"] != "failed":
-                    state["cause"] = start_cause()
-                elif answer == b"D":
-                    state["cause"] = OPEN_NOT_READY["desktop_idle"]
-                elif answer != b"F":
-                    state["cause"] = ""
-                state["phase"] = phases[answer]
-                if answer not in (b"R", b"B"):
-                    state.pop("served", None)
-                state["graph_status"] = graph.status_text()
-                if not mediation_ended.is_set(): context.commit()
-                if answer in (b"E",b"F") and mediation_ended.is_set():
-                    ended.set()
-                    return
-            except (OSError, ValueError):
-                ended.set()
-                return
-            ended.wait(0.25)
-    watcher = threading.Thread(target=poll, daemon=True)
     graph.start()
-    watcher.start()
-    server = Server(registry, name=manifest["name"], version="0.8.0", activation={
+    server = Server(registry, name=manifest["name"], version=build_version(), activation={
         "application": manifest["name"], "verbs": [verb],
         "handlers": {"open": open_handler(control,
             applications.HostActivationResult, applications.HostActivationOutcome,
-            phase=lambda: state["phase"], ended=ended, cause=lambda: state["cause"])}})
+            state=state, ended=ended)}})
     retire_lock = threading.Lock()
     def retire():
         with retire_lock:
@@ -2294,23 +3205,70 @@ def serve(instance, control_read, control_write, stdin, stdout, manifest, graph_
             mediation_ended.set()
             graph.retire_mediation()
             workflows.close()
+            model_folders.close()
+            integration.close()
             context.close()
             try:
                 if control.request(b"R") not in (b"V",b"R",b"B",b"U"): ended.set()
             except (OSError,ValueError): ended.set()
+            state.wake()
+    def read():
+        frame = read_frame_from(stdin.read)
+        if frame is not None and _mcp_call(frame):
+            with state.changed:
+                calls[0] += 1
+        return frame
     def write(body):
         write_frame_to(stdout.write, body)
         stdout.flush()
+        if _mcp_answer(body):
+            with state.changed:
+                calls[0] = max(0, calls[0] - 1)
+                state.changed.notify_all()
     try:
-        server.serve_owned_frames(lambda: read_frame_from(stdin.read), write, retire)
+        server.serve_owned_frames(read, write, retire)
     finally:
         retire()
         # The application-owned shutdown path survives MCP retirement. The
         # native parent retains this adapter until its backend ends or C joins it.
         ended.wait()
+        state.wake()
         control.close()
         graph.close()
-        watcher.join()
+
+
+def _mcp_call(frame):
+    """Whether an MCP frame is a request that expects an answer."""
+    try:
+        value = json.loads(frame)
+    except ValueError:
+        return False
+    return isinstance(value, dict) and "method" in value and value.get("id") is not None
+
+
+def _mcp_answer(frame):
+    """Whether an MCP frame answers a request."""
+    try:
+        value = json.loads(frame)
+    except ValueError:
+        return False
+    return isinstance(value, dict) and "method" not in value and value.get("id") is not None
+
+
+# The connector names the node pack's build-written version in this
+# variable (connector/host_windows.go, adapterVersionEnvironment).
+VERSION_ENVIRONMENT = "OA_COMFY_PACK_VERSION"
+_VERSION = re.compile(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\Z")
+
+
+def build_version(environ=None):
+    """The version the extension build wrote into the connector, or 0.0.0
+    with one log line when the connector names none."""
+    value = (os.environ if environ is None else environ).get(VERSION_ENVIRONMENT, "")
+    if _VERSION.match(value):
+        return value
+    _log("the connector names no build version; this adapter announces 0.0.0")
+    return "0.0.0"
 
 
 def _inherited_stream(handle, access, mode):

@@ -10,12 +10,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime/debug"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	facade "github.com/openabstractions/abstraction-facade/go"
+	applications "github.com/openabstractions/abstraction-facade/go/abstraction/facade/applications"
 	"github.com/openabstractions/abstraction-facade/go/supervision"
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-storage/go/layout"
@@ -46,13 +51,6 @@ const adapterMember = "oa_native_host.py"
 // readyLimit bounds the wait for a started ComfyUI's report. A first start
 // of ComfyUI Desktop can install its Python packages first.
 var readyLimit = 10 * time.Minute
-
-// readyPoll is how often the report is read while ComfyUI starts.
-var readyPoll = 250 * time.Millisecond
-
-// endedGrace is how long a host whose ComfyUI ended keeps answering before
-// it ends itself.
-const endedGrace = 5 * time.Second
 
 var errStartYourself = errors.New("Start ComfyUI yourself, then open it again: OpenAbstractions knows no program that starts this ComfyUI")
 
@@ -98,6 +96,8 @@ type host struct {
 	owned   bool
 	stopPID int
 	stopKey string
+	// stopAccepted is the served process whose node accepted a stop.
+	stopAccepted int
 }
 
 func (h *host) setCause(cause string) {
@@ -155,36 +155,38 @@ func (h *host) current(owned func(int) bool) (listening, error) {
 }
 
 // waitListening reads the report until it proves a listening ComfyUI, the
-// started process exits (exited closes) or ctx ends.
-func (h *host) waitListening(ctx context.Context, exited <-chan struct{}, owned func(int) bool, tick ...func()) (listening, error) {
+// started process exits (exited closes) or ctx ends. The report is read
+// again on each change of its folder: the node pack writes it once ComfyUI
+// listens (node/oa_listening.py).
+func (h *host) waitListening(ctx context.Context, exited <-chan struct{}, owned func(int) bool) (listening, error) {
 	ready, cancel := context.WithTimeout(ctx, readyLimit)
 	defer cancel()
-	ticker := time.NewTicker(readyPoll)
-	defer ticker.Stop()
+	changes, err := watchFolder(filepath.Dir(h.report))
+	if err != nil {
+		return listening{}, fmt.Errorf("ComfyUI's report folder cannot be watched: %w", err)
+	}
+	defer changes.close()
 	for {
 		if r, err := h.current(owned); err == nil {
 			return r, nil
 		}
-		for _, each := range tick {
-			each()
-		}
-		select {
-		case <-ready.Done():
-			if ctx.Err() == nil {
+		if err := changes.wait(ready, exited); err != nil {
+			switch {
+			case ctx.Err() != nil:
+				return listening{}, ctx.Err()
+			case ready.Err() != nil:
 				return listening{}, fmt.Errorf("ComfyUI did not report that it listens within %s", readyLimit)
+			case errors.Is(err, errFolderWaitDone):
+				return listening{}, errors.New("ComfyUI exited before it listened")
 			}
-			return listening{}, ctx.Err()
-		case <-exited:
-			return listening{}, errors.New("ComfyUI exited before it listened")
-		case <-ticker.C:
+			return listening{}, fmt.Errorf("ComfyUI's report folder cannot be watched: %w", err)
 		}
 	}
 }
 
-// run is the host's one startup: it serves this ComfyUI, and once that
-// ComfyUI is no longer served, the adapter's graph reader ends.
+// run is the host's one startup: it serves this ComfyUI. The adapter's
+// graph reader ends once the startup pushed its final phase (pushPhases).
 func (h *host) run(ctx context.Context, started func()) error {
-	defer h.graph.endAdapter()
 	return h.start(ctx, started)
 }
 
@@ -411,9 +413,17 @@ func (h *host) runPortable(ctx context.Context, started func()) error {
 	}
 	defer output.close()
 	stopKey := agentStopKey()
+	var job windows.Handle
+	defer func() {
+		if job != 0 {
+			//unchecked: release of the connector's query-only job handle
+			windows.CloseHandle(job)
+		}
+	}()
 	settings := supervision.Options{Executable: h.install.Program, Args: h.install.Args, Dir: h.install.Dir,
 		Env:    mergeEnvironment(os.Environ(), []string{agentStopEnvironment + "=" + stopKey}),
-		Stdout: output.write, Stderr: output.write, ForceTimeout: 10 * time.Second}
+		Stdout: output.write, Stderr: output.write, ForceTimeout: 10 * time.Second,
+		BeforeRun: func(handle uintptr) error { job = windows.Handle(handle); return nil }}
 	began := time.Now()
 	h.events.log(nativeLevelInfo, "ComfyUI is starting: "+h.install.Program+" -s "+filepath.Join(h.install.Base, "main.py"), nil)
 	p, err := supervision.Start(ctx, settings)
@@ -452,6 +462,19 @@ func (h *host) runPortable(ctx context.Context, started func()) error {
 		return failed("ComfyUI did not start", err)
 	}
 	h.events.log(nativeLevelInfo, fmt.Sprintf("ComfyUI listens on 127.0.0.1:%d, %d s after the start", r.Port, int(time.Since(began).Seconds())), nil)
+	reportLifetime, stopReport := context.WithCancel(ctx)
+	reportDone := make(chan struct{})
+	go func() {
+		defer close(reportDone)
+		handle := int64(job)
+		err := reportLocalHost(reportLifetime, facade.Discover(), applications.LocalHostDeclaration{
+			Base: fmt.Sprintf("http://127.0.0.1:%d", r.Port), Profiles: []string{"image"}, Job: &handle,
+		}, localHostReportInterval)
+		if err != nil && reportLifetime.Err() == nil {
+			h.events.log(nativeLevelWarn, "ComfyUI could not report its local inference server: "+err.Error(), nil)
+		}
+	}()
+	defer func() { stopReport(); <-reportDone }()
 	channelCtx, stopChannel := context.WithCancel(ctx)
 	channelDone := h.serveChannel(channelCtx, r)
 	defer func() { stopChannel(); <-channelDone }()
@@ -527,6 +550,41 @@ func adapterSettings(install comfyInstall, instance string, handles [4]uintptr, 
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr, Inherit: handles[:], ForceTimeout: 10 * time.Second}, nil
 }
 
+// adapterVersionEnvironment names the node pack's build-written version
+// for the adapter (oa_native_host.py build_version).
+const adapterVersionEnvironment = "OA_COMFY_PACK_VERSION"
+
+// packVersion is the version scripts/preview_build.py writes with
+// -ldflags -X main.packVersion. The release build builds the connector as
+// its module at the release version, which the build info carries.
+var packVersion string
+
+var versionPattern = regexp.MustCompile(`^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}$`)
+
+// buildVersion is the version the build wrote into this connector, "" for
+// a development build.
+func buildVersion() string {
+	if versionPattern.MatchString(packVersion) {
+		return packVersion
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		if v := strings.TrimPrefix(info.Main.Version, "v"); versionPattern.MatchString(v) {
+			return v
+		}
+	}
+	return ""
+}
+
+// adapterEnvironment is the adapter's clean environment with temp as its
+// temporary folder and the build version.
+func adapterEnvironment(temp string) ([]string, error) {
+	set := []string{"PYTHONNOUSERSITE=1", "PYTHONDONTWRITEBYTECODE=1"}
+	if v := buildVersion(); v != "" {
+		set = append(set, adapterVersionEnvironment+"="+v)
+	}
+	return (supervision.CleanEnvironment{Temp: temp, Set: set}).Build()
+}
+
 // runHost is owned-host: one comfyui application instance for the runtime.
 func runHost(ctx context.Context) error {
 	executable, err := os.Executable()
@@ -568,10 +626,17 @@ func runHost(ctx context.Context) error {
 	}
 	defer graph.close()
 	events := newNativeEvents()
+	go sendPendingSetupRequest(lifetime, local, events)
 	h := newHost(install, listeningFile(local), graph, events)
 	h.folders = accountFolders{Local: local, Roaming: roaming}
 	startup := newNativeStartup(h.run)
-	startup.agentStop = h.requestAgentStop
+	startup.agentStop, startup.personStop = h.requestAgentStop, h.requestPersonStop
+	maintenance, err := newIntegration(install, h.folders, executable, events)
+	if err != nil {
+		return err
+	}
+	maintenance.noteRunningImage()
+	startup.maintain = maintenance.handle
 	h.browserFailed = startup.browserFailed
 	h.idle = startup.desktopIdle
 	h.phase, h.cause = startup.setPhase, startup.setCause
@@ -601,7 +666,7 @@ func runHost(ctx context.Context) error {
 	if err := os.MkdirAll(roots.Tmp, 0o700); err != nil {
 		return err
 	}
-	env, err := (supervision.CleanEnvironment{Temp: roots.Tmp, Set: []string{"PYTHONNOUSERSITE=1", "PYTHONDONTWRITEBYTECODE=1"}}).Build()
+	env, err := adapterEnvironment(roots.Tmp)
 	if err != nil {
 		return err
 	}
@@ -623,13 +688,13 @@ func runHost(ctx context.Context) error {
 	// selfEnded is true once the host ends itself: its lease lapsed, or its
 	// ComfyUI failed or exited, and the next open starts a fresh host.
 	var selfEnded atomic.Bool
+	// The adapter says E once it holds the final phase and answered every
+	// call waiting on it.
 	startup.ended = func() {
-		// The grace lets a command waiting on the startup read its reason.
-		time.AfterFunc(endedGrace, func() {
-			selfEnded.Store(true)
-			endLapsedHost(retire, startup, cancelAdapter)
-		})
+		selfEnded.Store(true)
+		endLapsedHost(retire, startup, cancelAdapter)
 	}
+	go startup.pushPhases(adapterLifetime, graph.toAdapterFrame, graph.endAdapter)
 	presenceDone := make(chan struct{})
 	go func() {
 		defer close(presenceDone)

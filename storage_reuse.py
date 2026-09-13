@@ -248,7 +248,7 @@ def _resolved_digest(machine, url):
     def bind():
         import abstraction.model.api as model
         from abstraction.facade import Scope
-        return model, machine().resolve_model(scope=Scope.LOCAL)
+        return model, machine().resolve_model_resolver(scope=Scope.LOCAL)
     model, resolver = MODEL.resolve(bind)
     try:
         result = resolver.resolve(model.Ref(registry="hf", repo=repo, revision=revision, quant="", file=file))

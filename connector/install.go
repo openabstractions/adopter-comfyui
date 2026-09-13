@@ -3,10 +3,10 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/openabstractions/abstraction-identity/fileid"
@@ -22,8 +22,7 @@ import (
 // folder or a program from a file someone could edit: the program open
 // starts comes from that ComfyUI's own layout. Comfy Desktop's layout is not
 // documented, so every read of its settings is bounded and a file of another
-// shape finds nothing (the same rules as Setup's discovery,
-// monitor/internal/setup/comfy_official.go).
+// shape finds nothing (the same rules as Setup's retired discovery).
 
 // The kinds of ComfyUI the connector serves.
 const (
@@ -61,7 +60,6 @@ type accountFolders struct {
 }
 
 const settingsLimit = 1 << 20
-const entryLimit = 64
 
 var errNotInNodePack = errors.New("the connector is not inside a ComfyUI's custom_nodes\\" + nodeFolder + " folder")
 
@@ -188,9 +186,20 @@ func desktopProgram(local string) string {
 	return ""
 }
 
-// comfyDesktopProgram is Comfy Desktop's program, found by name: the first
-// program whose name holds "comfy" in a Comfy folder of local's Programs
-// folder, or in local\Comfy-Desktop. ComfyUI Desktop's folder is passed over.
+// registeredProgram is one uninstall registry entry: the name it shows, its
+// install folder and the program its icon names.
+type registeredProgram struct {
+	DisplayName, InstallLocation, DisplayIcon string
+}
+
+// registrations reads the account's uninstall registry
+// (readRegisteredPrograms); tests replace it.
+var registrations = readRegisteredPrograms
+
+// comfyDesktopProgram is Comfy Desktop's program: its installer's default
+// path under local, or the program its uninstall registration names, the
+// DisplayIcon program inside its InstallLocation. ComfyUI Desktop's own
+// folder is passed over; it is desktopProgram's.
 func comfyDesktopProgram(local string) string {
 	if local == "" {
 		return ""
@@ -199,33 +208,35 @@ func comfyDesktopProgram(local string) string {
 	if program := filepath.Join(programs, "Comfy Desktop", "Comfy Desktop.exe"); regularFile(program) {
 		return program
 	}
-	folders := []string{filepath.Join(local, "Comfy-Desktop")}
-	for _, entry := range entries(programs) {
-		name := strings.ToLower(entry.Name())
-		if entry.IsDir() && strings.Contains(name, "comfy") && name != "@comfyorgcomfyui-electron" {
-			folders = append(folders, filepath.Join(programs, entry.Name()))
-		}
+	entries, err := registrations()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "connector: part of the uninstall registry could not be read: %v\n", err)
 	}
-	for _, folder := range folders {
-		for _, entry := range entries(folder) {
-			name := strings.ToLower(entry.Name())
-			if strings.HasSuffix(name, ".exe") && strings.Contains(name, "comfy") && !strings.Contains(name, "uninstall") &&
-				regularFile(filepath.Join(folder, entry.Name())) {
-				return filepath.Join(folder, entry.Name())
-			}
+	electron := filepath.Join(programs, "@comfyorgcomfyui-electron")
+	for _, entry := range entries {
+		if !strings.Contains(strings.ToLower(entry.DisplayName), "comfy") {
+			continue
 		}
+		folder := filepath.Clean(strings.Trim(entry.InstallLocation, `"`))
+		icon := strings.Trim(entry.DisplayIcon, `"`)
+		if i := strings.LastIndex(icon, ","); i > strings.LastIndexAny(icon, `\/`) {
+			icon = strings.Trim(icon[:i], `"`)
+		}
+		program := filepath.Clean(icon)
+		name := strings.ToLower(filepath.Base(program))
+		if !filepath.IsAbs(folder) || !filepath.IsAbs(program) || filepath.Dir(program) != folder || strings.EqualFold(folder, electron) ||
+			!strings.HasSuffix(name, ".exe") || strings.Contains(name, "uninstall") || !regularFile(program) {
+			continue
+		}
+		return program
 	}
 	return ""
 }
 
+// entries is folder's entries in name order; a folder that cannot be read
+// has none.
 func entries(folder string) []os.DirEntry {
-	f, err := os.Open(folder)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	list, _ := f.ReadDir(entryLimit)
-	slices.SortFunc(list, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	list, _ := os.ReadDir(folder)
 	return list
 }
 
@@ -245,7 +256,7 @@ func sameFolder(a, b string) bool {
 }
 
 func readBounded(file string, limit int64) ([]byte, error) {
-	f, err := os.Open(file)
+	f, err := openShared(file)
 	if err != nil {
 		return nil, err
 	}

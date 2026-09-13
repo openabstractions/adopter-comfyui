@@ -1,0 +1,11 @@
+{
+  "name": "comfyui",
+  "panel": {"sections": [
+    {"id": "integration", "title": "Integration", "kind": "status", "context": "integration", "setup": true},
+    {"id": "hosts", "title": "ComfyUI on this computer", "kind": "commands", "context": "hosts", "setup": true,
+     "commands": ["host.connect", "host.use", "host.add"],
+     "inputs": [{"command": "host.use", "member": "host", "source": "entity"},
+                {"command": "host.connect", "member": "host", "source": "entity"},
+                {"command": "host.add", "member": "folder", "source": "folder"}]}
+  ]}
+}

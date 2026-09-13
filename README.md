@@ -10,6 +10,18 @@ video clips through OpenAbstractions (OA), the shared service on this machine.
 when ComfyUI closes, and the pinned FLUX.2 [klein] recipe's files are verified
 by digest before the workflow loads.
 
+## Example
+
+```text
+1. Set ABSTRACTION_COMFYUI_INVENTORY=service, then start ComfyUI.
+2. Open the OpenAbstractions sidebar tab.
+3. Click Load picture recipe.
+4. Edit the prompt and press Run.
+```
+
+[Create and save a picture through OpenAbstractions](#create-and-save-a-picture-through-openabstractions)
+explains each step and the permission question the first picture asks.
+
 Use the OA downloads sidebar to inspect Manager downloads, verify the pinned
 FLUX.2 Klein recipe assets, and load the prepared workflow into ComfyUI's
 canvas. The custom node sends asset requests to the OA job service; it does not
@@ -23,16 +35,10 @@ require you to copy files into an OA shared-store directory.
   and network access from that runtime to the selected model source.
 - Set `ABSTRACTION_COMFYUI_INVENTORY=service` before starting ComfyUI and restart
   it to show the OA downloads sidebar.
-- Download permission for the runtime's authenticated caller program. The
-  extension relay supplies its helper program for permission guidance. When
-  that program is unavailable, guidance supplies no permission command. The
-  Panel's Rights page can grant download permission. A missing or refused runtime
-  stays visible in Manager;
-  Manager's own downloader remains the fallback when no OA work was accepted.
-
-The package metadata points to this README. Source availability is not proof
-that a public package release is available; use the installation instructions
-for the exact release or source revision you have.
+- Download permission for the runtime's authenticated caller program, which
+  the Panel's Rights page can grant. A missing or refused runtime stays visible
+  in Manager, and Manager's own downloader remains the fallback when no OA work
+  was accepted.
 
 ## Create and save a picture through OpenAbstractions
 
@@ -83,7 +89,7 @@ appears and the image is written through ComfyUI's normal save node.
 
 ## Make a video clip through OpenAbstractions
 
-**OA Video Generate** submits a durable OA video job (job kind `inference`,
+**OA: Text to Video** submits a durable OA video job (job kind `inference`,
 profile `video`) and returns ComfyUI's `VIDEO` and the OA route. ComfyUI's
 **Get Video Components** gives the frames when a graph needs them. The
 node's model list holds `auto` and the models OA offers for video; `auto`
@@ -102,9 +108,13 @@ progress bar follows the job's steps, the node shows its place in the
 engine's queue, and stopping the ComfyUI run cancels the job. The provider
 chooses steps, guidance and decoder for the model. The clip arrives as MP4,
 WebM or AVI of at most 64 MiB, checked against its digest.
-`workflows/oa_video_generate_save.json` connects the node to ComfyUI's
-**Save Video**. The model list needs the OA router package
-(`abstraction.router`) beside the other OA Python packages.
+When OA offers `ltx-2.5` for video, open `oa_video_ltx25_text_to_video.json`
+from this node pack's example workflows. Edit the prompt and choose **Run**.
+The example asks OA whether the LTX-2.5 recipe fits its authored 1280×704
+text-to-video request and connects the result to ComfyUI's **Save Video**.
+With no eligible catalogue pick, it uses the Router's `auto` model.
+`oa_video_generate_save.json` uses the Router order for all requests. The model list needs the OA router package (`abstraction.router`)
+beside the other OA Python packages.
 
 ## Follow a prepared workflow
 
@@ -114,32 +124,22 @@ WebM or AVI of at most 64 MiB, checked against its digest.
    verify files already present in ComfyUI's model folders.
 3. If files are missing, choose **Download missing files and prepare
    workflow**. The adopter requests the missing pinned files through OA and
-   verifies their declared size and digest before marking them ready. Reusable
-   bytes are resolved through the runtime's authorized storage capability; the
-   UI reports the supplying store. Otherwise the job service fetches them from
-   the pinned source and the UI shows the source host. Opening the recipe does
-   not start a download.
+   verifies their declared size and digest before marking them ready. The UI
+   reports the supplying store, or the source host when the job service
+   fetches them. Opening the recipe does not start a download.
 4. Choose **Replace current canvas with prepared workflow**. The click loads
    the editable graph after the sidebar checks the graph's digest. When the
    canvas has unsaved changes, or this ComfyUI cannot say whether it has,
-   ComfyUI's own confirmation asks first, and declining keeps the canvas. OA asks no question here: the replacement is
-   the person's own action in ComfyUI, and its effect stays in ComfyUI.
+   ComfyUI's own confirmation asks first, and declining keeps the canvas. OA
+   asks no question here.
 5. Edit the prompt if you like, then use ComfyUI's **Run** control to render.
    Loading the graph starts no render.
 
 The recipe uses a pinned distilled-fp8 workflow variant with the compact files
 Setup prepares: the FP8 model, Comfy-Org's FP8/NVFP4 Qwen3 4B text encoder
-(`qwen_3_4b_fp4_flux2.safetensors`) and the FLUX.2 VAE, 8.26 GB together. It
-differs from the base checkpoint selected by ComfyUI's ordinary **Flux.2
-[Klein] 4B: Text to Image** template, whose own file names are the 16 GB
-full-precision files. Check the selected recipe and files before running it.
-
-The recorded UI render starts with all three verified assets already present.
-It confirms workflow loading and a successful CPU render. That run predates
-the click-only replacement and answered an OA question to load the graph.
-First-time download through the UI remains subject to the configured OA
-runtime, source rights, and network; the successful UI render did not exercise
-that download path.
+(`qwen_3_4b_fp4_flux2.safetensors`) and the FLUX.2 VAE, 8.26 GB together.
+ComfyUI's own **Flux.2 [Klein] 4B: Text to Image** template uses the 16 GB
+full-precision files instead.
 
 The separate **OA Image Generate** node calls the installed
 `abstraction.inference/image@1` service for an explicit model or `image@2` for
@@ -161,26 +161,14 @@ After an allow the node uploads the inputs again and starts the edit once more;
 it waits up to two minutes for the answer. A "never" answer reads to the node
 like an unanswered question, so the node waits the full two minutes before it
 reports the refusal. A refusal names that grant only when OA answered
-forbidden. Selecting this node is an
-explicit alternative to running an existing graph; no graph is translated or
-modified. Arbitrary graph nodes, seed, sampler, steps and other engine-specific
-controls have no representation in this node and require their ordinary Comfy
-workflow. The node refuses unsupported service modes, remote-only results,
-content over 8 MiB and incompatible image formats. It needs the public OA
-Python facade, inference and storage clients in Comfy's Python environment.
-Boundary tests cover refused and uncertain admissions. A configured Go service
-fixture exercises generated Python/Go Image dispatch with a stale selection,
-unavailable model inventory and a separate explicit run. The Python choice
-tests cover shared options, a recorded answer, pending/refused/dismissed results
-and one explicit image start with unchanged content.
-That fixture supplies its transport; native caller proof and a live image
-engine with rendered node output have separate qualification requirements.
+forbidden. The node translates and modifies no graph. Seed, sampler, steps
+and other engine-specific controls need an ordinary Comfy workflow. The node
+refuses unsupported service modes, remote-only results, content over 8 MiB
+and incompatible image formats. It needs the public OA Python facade,
+inference and storage clients in Comfy's Python environment.
 
 ## Operations and maintenance
 
 [SERVICE.md](SERVICE.md) documents package installation, runtime preflight,
 permissions, retained job
-records, storage reuse, Manager integration, and diagnostics. It is the
-maintainer's detailed guide. The bundled resident-model example is a separate
-legacy prototype; current ComfyUI model transfers use the job service and
-current OA identity/rights contracts.
+records, storage reuse, Manager integration, and diagnostics.

@@ -214,15 +214,7 @@ def deliver(url, directory, filename, *, size=0, digest="", _retry=None, _cancel
             if files.present(final):
                 if _retry is not None:
                     raise ValueError("the selected retry destination is already present")
-                if size or digest:
-                    entry = files.lstat(final)
-                    if (stat.S_ISLNK(entry.st_mode) or getattr(entry, "st_file_attributes", 0) & 0x400
-                            or not stat.S_ISREG(entry.st_mode)):
-                        raise ValueError("existing pinned model path is not a regular file")
-                    if size and entry.st_size != size:
-                        raise ValueError("existing model differs from pinned size")
-                    if pinned_digest and "sha256:" + _hash_file(final, _files=files) != pinned_digest:
-                        raise ValueError("existing model differs from pinned SHA256")
+                _check_present(files, final, pinned_size, pinned_digest)
                 return
             _spec(url, size, digest)
             record_path = final + ".oa-request.json"
@@ -255,18 +247,9 @@ def deliver(url, directory, filename, *, size=0, digest="", _retry=None, _cancel
                     files.verify_locator()
                 _write_new(record_path, record, _files=files)
             else:
-                with files.open(record_path, "r", encoding="utf-8") as source:
-                    record = json.loads(source.read(65537))
-                retained_url, retained_digest, retained_size = _described(record.get("spec"))
-                if (record.get("version") != 1 or record.get("final") != final
-                        or retained_url != url or record.get("required") != list(required)
-                        or (pinned_size and retained_size != pinned_size)
-                        or (pinned_digest and retained_digest.lower() != pinned_digest)
-                        or any(not isinstance(record.get(k), str) or not record[k]
-                               for k in ("endpoint", "owner", "epoch", "key"))):
-                    raise ValueError("retained request differs or is invalid; resolve it before changing this model")
+                record = _retained(files, record_path, final, url, required, pinned_size, pinned_digest)
                 spec = record["spec"].encode("utf-8")
-                digest, size = retained_digest, retained_size
+                _, digest, size = _described(record["spec"])
                 if (_retry is None and _cancelled is None and not record.get("cancelled_predecessor") and attempt(record) == 0
                         and _from_storage(deadline, url, final, digest, size, reuse_record, _files=files)[0]):
                     return
@@ -282,6 +265,278 @@ def deliver(url, directory, filename, *, size=0, digest="", _retry=None, _cancel
             # Keep recovery metadata: deletion/re-delivery reuses the accepted work.
     finally:
         _delivery_lock.release()
+
+
+def _check_present(files, final, size, digest):
+    """Refuse an existing file at final that differs from a pinned size or digest."""
+    if not size and not digest:
+        return
+    entry = files.lstat(final)
+    if (stat.S_ISLNK(entry.st_mode) or getattr(entry, "st_file_attributes", 0) & 0x400
+            or not stat.S_ISREG(entry.st_mode)):
+        raise ValueError("existing pinned model path is not a regular file")
+    if size and entry.st_size != size:
+        raise ValueError("existing model differs from pinned size")
+    if digest and "sha256:" + _hash_file(final, _files=files) != digest:
+        raise ValueError("existing model differs from pinned SHA256")
+
+
+def _retained(files, record_path, final, url, required, pinned_size, pinned_digest):
+    """The caller record of one model's retained request, refused when it names
+    another file, source, pin or requirement."""
+    with files.open(record_path, "r", encoding="utf-8") as source:
+        record = json.loads(source.read(65537))
+    retained_url, retained_digest, retained_size = _described(record.get("spec"))
+    if (record.get("version") != 1 or record.get("final") != final
+            or retained_url != url or record.get("required") != list(required)
+            or (pinned_size and retained_size != pinned_size)
+            or (pinned_digest and retained_digest.lower() != pinned_digest)
+            or any(not isinstance(record.get(k), str) or not record[k]
+                   for k in ("endpoint", "owner", "epoch", "key"))):
+        raise ValueError("retained request differs or is invalid; resolve it before changing this model")
+    return record
+
+
+# The most models one set delivers; abstraction-job admits 64 members.
+SET_MAX = 32
+
+
+def deliver_set(models, *, _admitted=None, _observe=None):
+    """Deliver several models as one OA download group.
+
+    models lists dicts with url, directory and filename, and optional size,
+    sha256:<hex> digest and destination (a ModelDestination), as deliver takes
+    them. A model already present is kept, and OA content storage may supply
+    a model first, as deliver does. The rest are one set of download jobs
+    submitted as one group whose first job is the parent of the others
+    (abstraction-job JOB-Y2, JOB-Y5, JOB-Y9): OA shows no job complete until
+    every one is, and cancelling the first job, or any other, ends them all.
+    Every model's bytes are copied to a staged file, and the staged files are
+    published together once every copy is verified.
+
+    Each model keeps deliver's caller record beside it, which also names the
+    set's keys and files in order, so a later call replays the same set and a
+    later deliver of one model resumes its job. A retained set whose every job
+    ended failed or cancelled is asked for again under new keys. When OA
+    definitely refuses the group, as a runtime without SubmitSet does, the jobs
+    are submitted one by one and a log line says so; an uncertain answer is
+    asked once more and then raises.
+
+    _admitted(jobs, grouped) is called once the jobs are admitted, with each
+    model's (record, request identity) in order, which cancel_retained
+    cancels: the first ends a group, and jobs admitted one by one end each by
+    its own. _observe(done, total) reports the set's combined progress.
+    Returns one state per model: present, supplied or complete. A refusal,
+    failure or cancellation raises, and the retained requests are kept.
+    """
+    import abstraction.job.acceptance as job
+    if not isinstance(models, (list, tuple)) or not 1 <= len(models) <= SET_MAX:
+        raise ValueError("a model set has 1 to %d models" % SET_MAX)
+    for model in models:
+        size, digest = model.get("size", 0), model.get("digest") or ""
+        if type(size) is not int or size < 0:
+            raise ValueError("pinned model size must be a nonnegative integer")
+        if digest and not (isinstance(digest, str) and digest.startswith("sha256:") and len(digest) == 71
+                           and all(c in "0123456789abcdef" for c in digest[7:].lower())):
+            raise ValueError("pinned model digest must be sha256:<64 hex>")
+    required = _required()
+    timeout, deadline = _deadline()
+    if not _delivery_lock.acquire(timeout=timeout):
+        raise TimeoutError("waiting for another model delivery; no new work submitted")
+    try:
+        with ExitStack() as custody:
+            states, pending = [], []
+            for index, model in enumerate(models):
+                destination = model.get("destination")
+                files = PATH_FILES if destination is None else custody.enter_context(destination.hold(create=True))
+                final = os.path.abspath(os.path.join(model["directory"], model["filename"]))
+                size, digest = model.get("size", 0), (model.get("digest") or "").lower()
+                if any(entry["final"] == final for entry in pending):
+                    raise ValueError("the model set names %s twice" % model["filename"])
+                if files.present(final):
+                    _check_present(files, final, size, digest)
+                    states.append("present")
+                    continue
+                _spec(model["url"], size, digest)
+                record_path = final + ".oa-request.json"
+                if destination is None:
+                    os.makedirs(os.path.dirname(final), exist_ok=True)
+                    retained = os.path.exists(record_path)
+                else:
+                    retained = files.present(record_path)
+                record = (_retained(files, record_path, final, model["url"], required, size, digest)
+                          if retained else None)
+                if record is None or (attempt(record) == 0 and not record.get("cancelled_predecessor")):
+                    known_digest, known_size = digest, size
+                    if record is not None:
+                        _, known_digest, known_size = _described(record["spec"])
+                    supplied, digest_found, size_found = _from_storage(
+                        deadline, model["url"], final, known_digest, known_size, (reuse_record_path(final), "", ""),
+                        _files=files)
+                    if supplied:
+                        states.append("supplied")
+                        continue
+                    if record is None:
+                        digest, size = digest_found, size_found
+                states.append("complete")
+                pending.append(dict(index=index, url=model["url"], files=files, final=final, record_path=record_path,
+                                    record=record, pinned_size=model.get("size", 0),
+                                    pinned_digest=(model.get("digest") or "").lower(), size=size, digest=digest))
+            if not pending:
+                return states
+            retained = [entry["record"] for entry in pending if entry["record"] is not None]
+            try:
+                if retained:
+                    first = retained[0]
+                    if any((r["endpoint"], r["owner"], r["epoch"]) != (first["endpoint"], first["owner"], first["epoch"])
+                           for r in retained):
+                        raise ValueError("the retained requests of this model set name different OA histories")
+                    binding, epoch = _restore(first, required, deadline), first["epoch"]
+                else:
+                    binding = _resolve(deadline, required)
+                    epoch = binding.get_history_window().history_epoch
+            except ValueError:
+                raise
+            except Exception as error:
+                # No record is written yet when none was retained, so OA holds no work for these files.
+                if not retained and unreachable(error):
+                    raise ServiceUnavailable(error) from error
+                raise
+            fresh = [entry for entry in pending if entry["record"] is None]
+            members = None
+            if len(fresh) == len(pending) and len(pending) >= 2:
+                keys = [uuid.uuid4().hex for _ in pending]
+                members = [dict(key=key, final=entry["final"]) for key, entry in zip(keys, pending)]
+            for entry in fresh:
+                key = members[pending.index(entry)]["key"] if members else uuid.uuid4().hex
+                spec = _spec(entry["url"], entry["size"], entry["digest"])
+                record = dict(version=1, endpoint=binding.endpoint, owner=binding.owner, epoch=epoch, key=key,
+                              required=list(required), spec=spec.decode("utf-8"), final=entry["final"])
+                if members:
+                    record["set"] = members
+                # Caller metadata is durable before the first possible acceptance.
+                if entry["files"].verify_locator is not None:
+                    entry["files"].verify_locator()
+                _write_new(entry["record_path"], record, _files=entry["files"])
+                entry["record"], entry["fresh"] = record, True
+            ordered = [dict(key=entry["record"]["key"], final=entry["final"]) for entry in pending]
+            grouped = (len(pending) >= 2 and all(entry["record"].get("set") == ordered and attempt(entry["record"]) == 0
+                                                 for entry in pending))
+            def identities_of():
+                return [job.RequestIdentity(key=entry["record"]["key"], history_epoch=entry["record"]["epoch"],
+                                            attempt=attempt(entry["record"])) for entry in pending]
+            identities = identities_of()
+            if grouped and not any(entry.get("fresh") for entry in pending) and _set_ended(binding, identities):
+                # The retained set ended failed or cancelled. Its models are asked
+                # for again under new keys, as a new set.
+                epoch = binding.get_history_window().history_epoch
+                renewed = [dict(key=uuid.uuid4().hex, final=entry["final"]) for entry in pending]
+                for entry, identity, member in zip(pending, identities, renewed):
+                    record = dict(entry["record"], key=member["key"], epoch=epoch, set=renewed,
+                                  ended_predecessor=dict(key=identity.key, history_epoch=identity.history_epoch,
+                                                         attempt=identity.attempt))
+                    record.pop("attempt", None)
+                    _replace_json_record(entry["record_path"], record, _files=entry["files"])
+                    entry["record"], entry["fresh"] = record, True
+                identities = identities_of()
+                LOG.info("[abstraction] the earlier download set of %d models ended; OA downloads it again",
+                         len(pending))
+            if grouped:
+                job_set = job.JobSet(group=True, members=[
+                    job.SetMember(submission=job.Submission(identity=identity, kind="download",
+                                                            spec=entry["record"]["spec"].encode("utf-8"),
+                                                            required_guarantees=list(required), label=""),
+                                  parent="member:1" if n else "")
+                    for n, (entry, identity) in enumerate(zip(pending, identities))])
+                refusal = _submit_set(binding, job_set)
+                if refusal:
+                    LOG.warning("[abstraction] OA did not take %d models as one download group (%s); "
+                                "they download one by one", len(pending), refusal)
+                    grouped = False
+            if not grouped:
+                for entry, identity in zip(pending, identities):
+                    _admit(binding, identity.key, identity.history_epoch, entry["record"]["spec"].encode("utf-8"),
+                           required, entry.get("fresh", False), attempt=identity.attempt)
+            if _admitted is not None:
+                # A group ends with its first job; jobs admitted one by one end each by its own.
+                _admitted([(entry["record"], identity) for entry, identity in zip(pending, identities)], grouped)
+            _await_set(binding, identities, grouped, deadline, _observe)
+            with ExitStack() as publish:
+                # A failed copy discards every staged file; leaving publishes them all.
+                for entry, identity in zip(pending, identities):
+                    output = publish.enter_context(entry["files"].staged(entry["final"], ".oa-model-",
+                                                                         keep_existing=True))
+                    _copy_into(binding, identity, output, expected_size=entry["pinned_size"],
+                               expected_digest=entry["pinned_digest"])
+            return states
+    finally:
+        _delivery_lock.release()
+
+
+def _set_ended(binding, identities):
+    """True when every job of a retained set ended failed or cancelled."""
+    for identity in identities:
+        observed = binding.observe_work(identity)
+        if observed.outcome != "observed" or observed.snapshot.state not in ("failed", "cancelled"):
+            return False
+    return True
+
+
+def _submit_set(binding, job_set):
+    """Submit a set and return "" when OA accepted it, or the refusal when OA
+    definitely did not take it as a set, such as a runtime without SubmitSet.
+    An uncertain answer is asked once more with the same members (a replay
+    returns the original receipts), and still uncertain it raises: the set may
+    run, and submitting its jobs one by one would conflict with it."""
+    uncertain = ""
+    for _ in range(2):
+        try:
+            accepted = binding.submit_set(job_set)
+        except Exception as error:
+            if getattr(error, "code", None) == "unknown_method":
+                return repr(error)
+            uncertain = repr(error)
+            continue
+        outcome = str(getattr(accepted.outcome, "value", accepted.outcome))
+        if outcome == "accepted":
+            return ""
+        if outcome != "unknown":
+            return outcome
+        uncertain = outcome
+    raise RuntimeError("download set acceptance remains uncertain (%s); retained requests kept" % uncertain)
+
+
+def _await_set(binding, identities, grouped, deadline, observe=None):
+    """Wait until every job of a set is complete. A group is read through Tree
+    on its first job (abstraction-job JOB-Y7); other sets job by job."""
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("model wait expired; accepted work and recovery records retained")
+        if grouped:
+            tree = binding.tree(identities[0])
+            if tree.outcome != "observed":
+                raise RuntimeError("download observation: " + str(tree.outcome))
+            snapshots = [node.snapshot for node in tree.nodes]
+            done, total = tree.progress.done, tree.progress.total
+        else:
+            snapshots = []
+            for identity in identities:
+                observed = binding.observe_work(identity)
+                if observed.outcome != "observed":
+                    raise RuntimeError("download observation: " + str(observed.outcome))
+                snapshots.append(observed.snapshot)
+            done = sum(s.progress.done for s in snapshots)
+            total = sum(s.progress.total for s in snapshots)
+        if observe is not None:
+            observe(done, total)
+        states = [str(getattr(s.state, "value", s.state)) for s in snapshots]
+        ended = [state for state in states if state in ("failed", "cancelled")]
+        if ended:
+            raise RuntimeError("download state: " + ("cancelled" if "cancelled" in ended else "failed")
+                               + "; retained requests kept")
+        if len(snapshots) >= len(identities) and all(state == "complete" for state in states):
+            return
+        time.sleep(min(0.1, max(0, deadline - time.monotonic())))
 
 
 def snapshot_record_path(local_dir):
@@ -561,19 +816,14 @@ def machine(deadline):
 
 def _resolve(deadline, required):
     from abstraction.facade import Scope
-    return _machine(deadline).resolve_jobs(guarantees=required, scope=Scope.LOCAL)
+    return _machine(deadline).resolve_job_acceptance(guarantees=required, scope=Scope.LOCAL)
 
 
 def _restore(record, required, deadline):
     if _configuration is None:
-        from abstraction.facade.jobs import Jobs
-        restore = Jobs.restore_installed
-    else:
-        restore = _configuration[1]
-    if _configuration is None:
-        return restore(record["endpoint"], record["owner"], required_guarantees=required, deadline=deadline,
-                       library=oa_route.library())
-    return restore(record["endpoint"], record["owner"], required_guarantees=required, deadline=deadline)
+        from abstraction.facade.jobs import restore_jobs
+        return restore_jobs(_machine(deadline), record["endpoint"], record["owner"], required_guarantees=required)
+    return _configuration[1](record["endpoint"], record["owner"], required_guarantees=required, deadline=deadline)
 
 
 def _write_new(path, record, *, _files=PATH_FILES):
@@ -764,17 +1014,27 @@ def _copy(binding, identity, final, *, expected_size=0, expected_digest="", _fil
     if readers not in ("1", "4"):
         raise ValueError("OA_COMFYUI_REAL_COPY_READERS must be 1 or 4")
     with _files.staged(final, ".oa-model-", keep_existing=True) as output:
-        hashing = _CopyHash(output)
-        if readers == "4":
-            binding.copy_result(identity, hashing, max_readers=4)
-        else:
-            binding.copy_result(identity, hashing)
-        output.flush()
-        if expected_size and hashing.size != expected_size:
-            raise ValueError("downloaded model differs from pinned size")
-        if expected_digest and "sha256:" + hashing.digest.hexdigest() != expected_digest.lower():
-            raise ValueError("downloaded model differs from pinned SHA256")
-        os.fsync(output.fileno())
+        _copy_into(binding, identity, output, expected_size=expected_size, expected_digest=expected_digest,
+                   readers=readers)
+
+
+def _copy_into(binding, identity, output, *, expected_size=0, expected_digest="", readers=None):
+    """Copy one complete result into a staged output and check its pins."""
+    if readers is None:
+        readers = os.environ.get("OA_COMFYUI_REAL_COPY_READERS", "1")
+        if readers not in ("1", "4"):
+            raise ValueError("OA_COMFYUI_REAL_COPY_READERS must be 1 or 4")
+    hashing = _CopyHash(output)
+    if readers == "4":
+        binding.copy_result(identity, hashing, max_readers=4)
+    else:
+        binding.copy_result(identity, hashing)
+    output.flush()
+    if expected_size and hashing.size != expected_size:
+        raise ValueError("downloaded model differs from pinned size")
+    if expected_digest and "sha256:" + hashing.digest.hexdigest() != expected_digest.lower():
+        raise ValueError("downloaded model differs from pinned SHA256")
+    os.fsync(output.fileno())
 
 
 class _CopyHash:

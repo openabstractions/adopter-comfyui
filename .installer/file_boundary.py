@@ -7,7 +7,7 @@ caveat. CPython 3.12's direct CreateProcess audit command line is not reliable;
 that event checks its executable, cwd and inherited environment only.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import os
 from pathlib import Path
 import shutil
@@ -154,6 +154,139 @@ def missing_child(root, relative):
     if not suffix.parts:
         raise ValueError('child must be a nonempty relative name')
     return target
+
+
+def _output_component(name):
+    if not name or name in ('.', '..') or Path(name).is_reserved() or any(char in name for char in '/\\:\0'):
+        raise ValueError('invalid output component')
+
+
+def _windows_output_directory(path, held):
+    """Create the leaf and its files relative to open directory handles."""
+    import _winapi
+    import ctypes as c
+    from ctypes import wintypes as w
+    import msvcrt
+
+    class UnicodeString(c.Structure):
+        _fields_ = [('length', w.USHORT), ('maximum', w.USHORT), ('data', w.LPWSTR)]
+
+    class ObjectAttributes(c.Structure):
+        _fields_ = [('length', w.ULONG), ('root', w.HANDLE), ('name', c.POINTER(UnicodeString)),
+                    ('attributes', w.ULONG), ('security', c.c_void_p), ('quality', c.c_void_p)]
+
+    class IOStatus(c.Structure):
+        _fields_ = [('status_or_pointer', c.c_void_p), ('information', c.c_size_t)]
+
+    if len(path.drive) != 2 or not path.drive[0].isascii() or not path.drive[0].isalpha() or path.drive[1] != ':':
+        raise ValueError('output requires a local volume')
+    drive_type = c.WinDLL('kernel32', use_last_error=True).GetDriveTypeW
+    drive_type.argtypes, drive_type.restype = [w.LPCWSTR], w.UINT
+    if drive_type(path.anchor) not in (2, 3, 5, 6):
+        raise ValueError('output requires a local volume')
+    native = c.WinDLL('ntdll')
+    native.NtCreateFile.argtypes = (c.POINTER(w.HANDLE), w.ULONG, c.POINTER(ObjectAttributes),
+                                   c.POINTER(IOStatus), c.c_void_p, w.ULONG, w.ULONG,
+                                   w.ULONG, w.ULONG, c.c_void_p, w.ULONG)
+    native.NtCreateFile.restype = w.LONG
+    native.RtlNtStatusToDosError.argtypes, native.RtlNtStatusToDosError.restype = [w.LONG], w.ULONG
+
+    def create(parent, name, directory, disposition):
+        _output_component(name)
+        size = len(name.encode('utf-16-le'))
+        if size > 65532:
+            raise ValueError('output component is too long')
+        buffer = c.create_unicode_buffer(name, size // 2 + 1)
+        component = UnicodeString(size, size + 2, c.cast(buffer, w.LPWSTR))
+        # OBJ_DONT_REPARSE | OBJ_CASE_INSENSITIVE. Share reads alone.
+        attributes = ObjectAttributes(c.sizeof(ObjectAttributes), parent, c.pointer(component), 0x1040)
+        handle = w.HANDLE()
+        access = 0x001000A1 if directory else 0x00100102
+        # FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT plus the required type.
+        options = 0x00200020 | (0x1 if directory else 0x40)
+        status = native.NtCreateFile(c.byref(handle), access, c.byref(attributes), c.byref(IOStatus()),
+                                    None, 0, 1, disposition, options, None, 0)
+        if status < 0:
+            raise c.WinError(native.RtlNtStatusToDosError(status))
+        return handle.value
+
+    def descriptor(handle, flags):
+        try:
+            return msvcrt.open_osfhandle(handle, flags | os.O_BINARY)
+        except OSError:
+            _winapi.CloseHandle(handle)
+            raise
+
+    def hold(handle):
+        fd = descriptor(handle, os.O_RDONLY)
+        held.callback(os.close, fd)
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError('output directory is linked or contains a reparse point')
+        return handle
+
+    directory = hold(_winapi.CreateFile(path.anchor, 0x81, 1, 0, 3, 0x02200000, 0))
+    for part in path.parts[1:-1]:
+        directory = hold(create(directory, part, True, 3))  # FILE_OPEN_IF
+    directory = hold(create(directory, path.name, True, 2))  # FILE_CREATE
+
+    def write(name, data):
+        fd = descriptor(create(directory, name, False, 2), os.O_WRONLY)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+
+    return write
+
+
+@contextmanager
+def fresh_output_directory(path):
+    """Create a fresh local directory and exclusively write single-name children."""
+    path = Path(path).absolute()
+    if len(path.parts) < 2 or '..' in path.parts or path.is_reserved():
+        raise ValueError('output requires a fresh physical directory path')
+    with ExitStack() as held:
+        if os.name == 'nt':
+            yield _windows_output_directory(path, held)
+            return
+
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent = os.open(path.anchor, flags)
+        held.callback(os.close, parent)
+        for component in path.parts[1:-1]:
+            try:
+                os.mkdir(component, 0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+            parent = os.open(component, flags, dir_fd=parent)
+            held.callback(os.close, parent)
+        # mkdir does not return a handle on POSIX. Keep the final parent
+        # under the effective user's control while we create and open its child.
+        info = os.fstat(parent)
+        if info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise ValueError('output parent must be controlled by the current user')
+        os.mkdir(path.name, 0o700, dir_fd=parent)
+        created = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        directory = os.open(path.name, flags, dir_fd=parent)
+        held.callback(os.close, directory)
+        identity = os.fstat(directory)
+        if not os.path.samestat(created, identity):
+            raise ValueError('output directory changed before writing')
+
+        def verify():
+            ordinary_path(path, kind='directory')
+            if not os.path.samestat(identity, path.stat(follow_symlinks=False)):
+                raise ValueError('output directory changed during writing')
+
+        def write(name, data):
+            _output_component(name)
+            verify()
+            options = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            fd = os.open(name, options, 0o600, dir_fd=directory)
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(data)
+
+        yield write
+        verify()
 
 
 def extended_path(path: os.PathLike[str] | str) -> Path:

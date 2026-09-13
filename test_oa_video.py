@@ -20,13 +20,14 @@ import unittest
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
-for _layer in ("abstraction-inference", "abstraction-job", "abstraction-router"):
+for _layer in ("abstraction-inference", "abstraction-job", "abstraction-model", "abstraction-router"):
     _path = HERE.parent / _layer / "py"
     if _path.is_dir() and str(_path) not in sys.path:
         sys.path.append(str(_path))
 try:
     import abstraction.inference.job as jobwire
     import abstraction.job.acceptance as acceptance
+    from abstraction.model import api as modelwire
     import abstraction.router as router
     HAVE_CODECS = True
 except ImportError:
@@ -152,9 +153,9 @@ class Router:
         return router.OfferSnapshot(outcome=self.outcome, observation=None, offers=self.offers)
 
 
-def result_document(media_type, data, profile="video"):
+def result_document(media_type, data, profile="video", model="fastwan-2.2-ti2v-5b"):
     return jobwire.encode(jobwire.Document(result=jobwire.JobResult(
-        profile=profile, host="sdcpp-video", model="fastwan-2.2-ti2v-5b",
+        profile=profile, host="sdcpp-video", model=model,
         deliveries=[jobwire.Delivery(digest=digest(data), media_type=media_type, size=len(data),
                                      location="local")])))
 
@@ -164,11 +165,12 @@ RUNNING = "running"
 
 class Fixture:
     def fixture(self, snapshots=None, media_type="video/webm", data=TEST_WEBM, delivered=None,
-                corrupt=False, offers=(), admission="accepted", offer_outcome="offered"):
+                corrupt=False, offers=(), admission="accepted", offer_outcome="offered",
+                model="fastwan-2.2-ti2v-5b", fit=None):
         log = []
         snapshots = snapshots or [("pending", 0, 0, "queue:2", None), (RUNNING, 1, 3, "", None),
                                   (RUNNING, 3, 3, "", None), ("complete", 1, 1, "", None)]
-        jobs = Jobs(log, snapshots, result_document(media_type, data), admission)
+        jobs = Jobs(log, snapshots, result_document(media_type, data, model=model), admission)
         reader = Reader(log, data if delivered is None else delivered, corrupt)
         writer = Writer(log)
         route = Router(log, offers, offer_outcome)
@@ -178,8 +180,8 @@ class Fixture:
             def __init__(self, deadline):
                 deadlines.append(deadline)
 
-            def resolve_jobs(self, *, guarantees=(), scope):
-                log.append(("resolve_jobs", tuple(guarantees), scope))
+            def resolve_job_acceptance(self, *, guarantees=(), scope):
+                log.append(("resolve_job_acceptance", tuple(guarantees), scope))
                 return jobs
 
             def resolve_storage(self, *, scope):
@@ -190,6 +192,15 @@ class Fixture:
 
             def resolve_router(self, *, scope):
                 return route
+
+            def resolve_model_catalog(self, *, scope):
+                return self
+
+            def fit_recipes(self, use, width, height, frames):
+                log.append(("fit_recipes", use, width, height, frames))
+                if fit is None:
+                    raise RuntimeError("unknown_method")
+                return fit
 
         facade = types.ModuleType("abstraction.facade")
         facade.Scope = Row(LOCAL="local")
@@ -230,7 +241,7 @@ class VideoJobTests(Fixture, unittest.TestCase):
         self.assertEqual(progress, [(0, 0, "queue:2"), (1, 3, ""), (3, 3, ""), (1, 1, "")])
         self.assertEqual(log[-3:], [("open", digest(TEST_WEBM)), "copy", "close"])
         self.assertFalse([entry for entry in log if isinstance(entry, tuple) and entry[0] == "cancel"])
-        self.assertIn(("resolve_jobs", (oa_video.RECOVERABLE_UPSTREAM,), "local"), log)
+        self.assertIn(("resolve_job_acceptance", (oa_video.RECOVERABLE_UPSTREAM,), "local"), log)
 
     def test_the_recoverable_guarantee_is_the_one_the_job_contract_names(self):
         self.assertEqual([oa_video.RECOVERABLE_UPSTREAM], jobwire.EXECUTION_GUARANTEES)
@@ -411,7 +422,7 @@ class VideoJobTests(Fixture, unittest.TestCase):
                     self.run_video(machine, model="auto", first_frame_png=TEST_PNG)
                 self.assertIn(str(error), str(refused.exception))
                 self.assertNotIn("install a video model", str(refused.exception))
-                self.assertFalse([entry for entry in log if isinstance(entry, tuple) and entry[0] in ("resolve_jobs", "submit", "write", "open", "cancel")])
+                self.assertFalse([entry for entry in log if isinstance(entry, tuple) and entry[0] in ("resolve_job_acceptance", "submit", "write", "open", "cancel")])
 
     def test_typed_router_refusals_return_no_names_and_perform_no_work(self):
         leaked = "refused-secret-model"
@@ -430,7 +441,7 @@ class VideoJobTests(Fixture, unittest.TestCase):
                     self.assertNotIn("install a video model", message)
                     self.assertNotIn("grant", message)
                     self.assertNotIn("Panel", message)
-                    self.assertFalse([entry for entry in log if isinstance(entry, tuple) and entry[0] in ("resolve_jobs", "submit", "write", "open", "cancel")])
+                    self.assertFalse([entry for entry in log if isinstance(entry, tuple) and entry[0] in ("resolve_job_acceptance", "submit", "write", "open", "cancel")])
 
     def test_auto_successful_empty_offer_names_model_installation(self):
         machine, log, _ = self.fixture(offers=[])
@@ -438,7 +449,7 @@ class VideoJobTests(Fixture, unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"offers no video model to ComfyUI; install a video model"):
             self.run_video(machine, model="auto", first_frame_png=TEST_PNG)
         self.assertEqual(oa_video._offer_error, "")
-        self.assertFalse([entry for entry in log if isinstance(entry, tuple) and entry[0] in ("resolve_jobs", "submit", "write", "open", "cancel")])
+        self.assertFalse([entry for entry in log if isinstance(entry, tuple) and entry[0] in ("resolve_job_acceptance", "submit", "write", "open", "cancel")])
 
     def test_overlapping_empty_discovery_keeps_this_generations_refusal(self):
         refused_machine, log, _ = self.fixture(offer_outcome=router.OfferOutcome.NOT_PERMITTED)
@@ -459,7 +470,7 @@ class VideoJobTests(Fixture, unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, r"discovery failed.*not_permitted") as refused:
                 self.run_video(refused_machine, model="auto", first_frame_png=TEST_PNG)
         self.assertNotIn("install a video model", str(refused.exception))
-        self.assertFalse([entry for entry in log if isinstance(entry, tuple) and entry[0] in ("resolve_jobs", "submit", "write", "open", "cancel")])
+        self.assertFalse([entry for entry in log if isinstance(entry, tuple) and entry[0] in ("resolve_job_acceptance", "submit", "write", "open", "cancel")])
 
 
 class RequestBoundTests(unittest.TestCase):
@@ -491,7 +502,7 @@ class RequestBoundTests(unittest.TestCase):
                 self.assertIn("_content.read_delivery(", source)
 
 
-@unittest.skipUnless(HAVE_CODECS and HAVE_TENSORS, "OA codecs, numpy, PIL and torch are required")
+@unittest.skipUnless(HAVE_CODECS, "OA's generated Python codecs are not importable")
 class NodeTests(Fixture, unittest.TestCase):
     def comfy(self, log):
         class VideoFromFile:
@@ -538,11 +549,110 @@ class NodeTests(Fixture, unittest.TestCase):
         self.assertIn(("bar_value", 3, 3), log)
         self.assertEqual([entry for entry in log if entry[0] == "bar_value"][-1], ("bar_value", 1, 1))
 
+    def test_ltx_workflow_uses_the_fit_pick_and_returns_video(self):
+        graph = json.loads((HERE / "workflows" / "oa_video_ltx25_text_to_video.json").read_bytes())
+        nodes = {node["type"]: node for node in graph["nodes"]}
+        source, save = nodes["OAVideoLTX25Generate"], nodes["SaveVideo"]
+        link = [1, source["id"], 0, save["id"], 0, "VIDEO"]
+        self.assertEqual(graph["links"], [link])
+        self.assertEqual(save["inputs"][0]["link"], link[0])
+        self.assertEqual(source["outputs"][0]["links"], [link[0]])
+        self.assertIsNone(source["inputs"][0]["link"])
+
+        fit = modelwire.RecipeFitResult(outcome=modelwire.FitOutcome.FITTED, catalog_version="fixture", pool_bytes=60,
+                                        recipes=[modelwire.RecipeFit(recipe="ltx-2.5", title="LTX-2.5", fit=modelwire.Fit.FITS,
+                                                                    availability=modelwire.Availability.SERVED,
+                                                                    need_bytes=60, download_bytes=0, complete=True)], pick=0)
+        machine, log, _ = self.fixture(model="ltx-2.5", fit=fit, offers=[
+            router.Offer(family="fastwan", names=["fastwan"], servers=["other-video"]),
+            router.Offer(family="ltx", names=["ltx-2.5"], servers=["sdcpp-video"]),
+        ])
+        oa_video.configure(machine)
+        self.addCleanup(oa_video.configure, None)
+        required = oa_video.OAVideoLTX25Generate.INPUT_TYPES()["required"]
+        self.assertEqual(required["model"][0], ["auto", "fastwan", "ltx-2.5"])
+        self.assertEqual(source["widgets_values"][0], "auto")
+        log.clear()
+        with patch.dict(sys.modules, self.comfy(log)), patch.object(oa_video, "POLL_SECONDS", 0):
+            video, route = oa_video.OAVideoLTX25Generate().generate(*source["widgets_values"])
+        self.assertIn(("fit_recipes", modelwire.CatalogUse.VIDEO, 1280, 704, 49), log)
+        self.assertFalse(any(isinstance(entry, tuple) and entry[0] == "offer" for entry in log))
+
+        submission, request = self.submitted(log)
+        self.assertEqual((submission.kind, request.profile, request.duration_ms), ("inference", "video", 2000))
+        self.assertEqual((request.image.model, request.image.mode, request.image.size),
+                         ("ltx-2.5", "generate", "1280x704"))
+        self.assertEqual(request.image.prompt, source["widgets_values"][1])
+        self.assertEqual(request.image.image_digest, "")
+        self.assertEqual(oa_video.OAVideoGenerate.RETURN_TYPES[0], "VIDEO")
+        self.assertEqual(video.source.getvalue(), TEST_WEBM)
+        self.assertEqual(json.loads(route)["model"], "ltx-2.5")
+
+    def test_authored_video_uses_router_when_fit_is_missing_or_cannot_qualify_the_request(self):
+        fit = modelwire.RecipeFitResult(outcome=modelwire.FitOutcome.FITTED, catalog_version="fixture", pool_bytes=60,
+                                        recipes=[modelwire.RecipeFit(recipe="ltx-2.5", title="LTX-2.5", fit=modelwire.Fit.FITS,
+                                                                    availability=modelwire.Availability.SERVED,
+                                                                    need_bytes=60, download_bytes=0, complete=True,
+                                                                    estimate_seconds=903)], pick=0)
+        no_pick = modelwire.RecipeFitResult(outcome=modelwire.FitOutcome.FITTED, catalog_version="fixture",
+                                            pool_bytes=60, recipes=fit.recipes)
+        for name, result, duration, frames in (("older runtime", None, 5000, 121),
+                                                ("no pick", no_pick, 5000, 121),
+                                                ("outside the frame window", fit, 6000, 0)):
+            with self.subTest(name=name):
+                machine, log, _ = self.fixture(model="fastwan", fit=result, offers=[
+                    router.Offer(family="fastwan", names=["fastwan"], servers=["video"]),
+                ])
+                with self.assertLogs("abstraction", level="INFO") as logged:
+                    oa_video.generate("auto", "clip", "1280x704", duration, machine_factory=machine,
+                                      sleep=lambda _: None, _authored_recipe=True)
+                self.assertIn(("fit_recipes", modelwire.CatalogUse.VIDEO, 1280, 704, frames), log)
+                self.assertEqual(self.submitted(log)[1].image.model, "fastwan")
+                self.assertEqual(sum("using Router order" in line for line in logged.output), 1)
+
+    def test_authored_video_uses_fit_only_within_the_engine_prompt_byte_limit(self):
+        fit = modelwire.RecipeFitResult(
+            outcome=modelwire.FitOutcome.FITTED, catalog_version="fixture", pool_bytes=60,
+            recipes=[modelwire.RecipeFit(recipe="ltx-2.5", title="LTX-2.5", fit=modelwire.Fit.FITS,
+                                         availability=modelwire.Availability.SERVED,
+                                         need_bytes=60, download_bytes=0, complete=True)], pick=0)
+        offers = [router.Offer(family="fastwan", names=["fastwan"], servers=["other-video"]),
+                  router.Offer(family="ltx", names=["ltx-2.5"], servers=["sdcpp-video"])]
+        for name, prompt, expected, discovery in (
+                ("ASCII at limit", "a" * 2048, "ltx-2.5", "fit_recipes"),
+                ("ASCII over limit", "a" * 2049, "fastwan", "offer"),
+                ("UTF-8 at limit", "é" * 1024, "ltx-2.5", "fit_recipes"),
+                ("UTF-8 over limit", "é" * 1024 + "a", "fastwan", "offer")):
+            with self.subTest(name=name):
+                machine, log, _ = self.fixture(model=expected, fit=fit, offers=offers)
+                oa_video.generate("auto", prompt, "1280x704", 2000, machine_factory=machine,
+                                  sleep=lambda _: None, _authored_recipe=True)
+                self.assertEqual([entry[0] for entry in log if isinstance(entry, tuple)
+                                  and entry[0] in ("fit_recipes", "offer")], [discovery])
+                request = self.submitted(log)[1]
+                self.assertEqual((request.image.model, request.image.prompt), (expected, prompt))
+
+    def test_generic_and_edited_requests_keep_their_normal_model_selection(self):
+        for name, authored, model, size, frame in (
+                ("generic", False, "auto", "1280x704", None),
+                ("authored with another size", True, "auto", "832x480", None),
+                ("authored with a first frame", True, "auto", "1280x704", TEST_PNG),
+                ("explicit model", True, "fastwan", "1280x704", None)):
+            with self.subTest(name=name):
+                machine, log, _ = self.fixture(model="fastwan", offers=[
+                    router.Offer(family="fastwan", names=["fastwan"], servers=["video"]),
+                ])
+                oa_video.generate(model, "clip", size, 2000, first_frame_png=frame, machine_factory=machine,
+                                  sleep=lambda _: None, _authored_recipe=authored)
+                self.assertEqual(self.submitted(log)[1].image.model, "fastwan")
+                self.assertFalse(any(isinstance(entry, tuple) and entry[0] == "fit_recipes" for entry in log))
+
     def test_generate_never_decodes_the_clip(self):
         source = (HERE / "oa_video.py").read_text(encoding="utf-8")
         for name in ("get_components", "get_frame_count", "get_dimensions"):
             self.assertNotIn(name, source)
 
+    @unittest.skipUnless(HAVE_TENSORS, "numpy, PIL and torch are required for an image tensor")
     def test_node_encodes_one_first_frame_as_png(self):
         machine, log, _ = self.fixture()
         oa_video.configure(machine)
@@ -587,6 +697,8 @@ class WorkflowTests(unittest.TestCase):
     def test_the_package_registers_the_video_node(self):
         text = (HERE / "__init__.py").read_text(encoding="utf-8")
         self.assertIn('"OAVideoGenerate": OAVideoGenerate', text)
+        self.assertIn('"OAVideoGenerate": "OA: Text to Video"', text)
+        self.assertIn('"OAVideoLTX25Generate": OAVideoLTX25Generate', text)
 
 
 if __name__ == "__main__":

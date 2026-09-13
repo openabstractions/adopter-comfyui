@@ -895,3 +895,66 @@ def install(routes=None, add=None, environ=None):
     except Exception as error:  # the extension never stops ComfyUI from starting
         LOG.warning("[openabstractions] %s is not served: %r", ROUTE, error)
         return False
+
+
+# The folders this ComfyUI reads model files from, for its OpenAbstractions
+# adapter's model_folders entities (oa_native_host.ModelFolders).
+
+FOLDERS_ROUTE = "/openabstractions/model_folders"
+FOLDERS_LIMIT = 1024
+
+
+def configured_folders(folder_paths):
+    """ComfyUI's models tree and every folder its folder_paths registers, in
+    order and each once: its own subfolders, every extra_model_paths.yaml
+    folder, Comfy Desktop's configured folders and the folders custom nodes
+    and this pack added. Only absolute folders are answered."""
+    folders = []
+
+    def add(path):
+        if isinstance(path, str) and os.path.isabs(path):
+            path = os.path.normpath(path)
+            if path not in folders and len(folders) < FOLDERS_LIMIT:
+                folders.append(path)
+
+    add(getattr(folder_paths, "models_dir", None))
+    registered = getattr(folder_paths, "folder_names_and_paths", None)
+    for entry in (registered.values() if isinstance(registered, dict) else ()):
+        paths = entry[0] if isinstance(entry, (tuple, list)) and entry else ()
+        for path in (paths if isinstance(paths, (list, tuple)) else ()):
+            add(path)
+    return folders
+
+
+_folders_registered = []
+
+
+def install_folders(routes=None):
+    """Serve FOLDERS_ROUTE on ComfyUI's own server to its own origin. Returns
+    True when the route is served."""
+    try:
+        if routes is None:
+            server = sys.modules.get("server")
+            instance = getattr(getattr(server, "PromptServer", None), "instance", None)
+            if instance is None:
+                LOG.info("[openabstractions] no running ComfyUI server; %s is not served", FOLDERS_ROUTE)
+                return False
+            routes = instance.routes
+        if any(table is routes for table in _folders_registered):
+            return True
+        from aiohttp import web
+
+        @routes.get(FOLDERS_ROUTE)
+        async def folders_route(request):
+            if not same_origin(request.headers, request.scheme, request.host, request.remote):
+                return web.json_response({"folders": []}, status=403)
+            folder_paths = sys.modules.get("folder_paths")
+            if folder_paths is None:
+                return web.json_response({"folders": []}, status=503)
+            return web.json_response({"folders": configured_folders(folder_paths)})
+
+        _folders_registered.append(routes)
+        return True
+    except Exception as error:  # the extension never stops ComfyUI from starting
+        LOG.warning("[openabstractions] %s is not served: %r", FOLDERS_ROUTE, error)
+        return False

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -86,19 +87,53 @@ func (h *host) ownStarted(pid int) (startedRecord, bool) {
 	return r, true
 }
 
-// serverLogFile is the started server's output in OA's ComfyUI folder.
-func (h *host) serverLogFile() string {
-	return filepath.Join(filepath.Dir(h.report), "server.log")
+// recordWriter is the host's OA logging write, nil without one.
+func (h *host) recordWriter() recordWriter {
+	if h.events == nil {
+		return nil
+	}
+	return h.events.write
+}
+
+// removeLegacyServerLog removes server.log, where earlier connectors kept a
+// started server's output unredacted beside the report. Only a regular file
+// in a plain folder goes: a link or junction is never followed.
+func (h *host) removeLegacyServerLog() {
+	if h.report == "" {
+		return
+	}
+	folder := filepath.Dir(h.report)
+	if info, err := os.Lstat(folder); err != nil || !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return
+	}
+	path := filepath.Join(folder, "server.log")
+	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+		//unchecked: a file that stays is removed by the next start
+		_ = os.Remove(path)
+	}
 }
 
 // runComfyDesktop serves a Comfy Desktop install that serves no ComfyUI yet.
 func (h *host) runComfyDesktop(ctx context.Context, started func()) error {
+	h.removeLegacyServerLog()
 	state := h.desktopState()
 	inst, instErr := findDesktopInstallation(state, h.install.Base)
 	ready, cancel := context.WithTimeout(ctx, readyLimit)
 	defer cancel()
-	ticker := time.NewTicker(readyPoll)
-	defer ticker.Stop()
+	// Each pass below reads again once ComfyUI's report folder or Comfy
+	// Desktop's state folder changes, or a process it waits for exits.
+	report, err := watchFolder(filepath.Dir(h.report))
+	if err != nil {
+		return fmt.Errorf("ComfyUI's report folder cannot be watched: %w", err)
+	}
+	defer report.close()
+	folders := []*folderChanges{report}
+	if state != "" {
+		if desktop, err := watchExistingFolder(state); err == nil {
+			defer desktop.close()
+			folders = append(folders, desktop)
+		}
+	}
 	said := byte(0)
 	say := func(phase byte, line string) {
 		if said != phase {
@@ -106,7 +141,6 @@ func (h *host) runComfyDesktop(ctx context.Context, started func()) error {
 			h.events.log(nativeLevelInfo, line, nil)
 		}
 	}
-	output := newServerLog(h.serverLogFile())
 	for {
 		if r, err := h.current(nil); err == nil {
 			if rec, ok := h.ownStarted(r.PID); ok {
@@ -114,29 +148,40 @@ func (h *host) runComfyDesktop(ctx context.Context, started func()) error {
 			}
 			return h.attach(ctx, r, started, false)
 		}
-		if _, ok := h.liveStarted(); ok {
-			// OA's server from an earlier start is still starting.
-			h.setPhase(output.phase(), false)
+		var waited []int
+		if rec, ok := h.liveStarted(); ok {
+			// OA's server from an earlier start is still starting; its
+			// output went to that start's connector.
+			h.setPhase('L', false)
 			say('S', "ComfyUI's server that OpenAbstractions started is still starting")
-		} else if instErr == nil && desktopRunning(state, inst) {
+			for _, p := range rec.Processes {
+				waited = append(waited, p.PID)
+			}
+		} else if record, ok := desktopRunsInstallNow(state, inst, instErr); ok {
 			h.setPhase('Y', false)
 			say('Y', "ComfyUI is already starting in Comfy Desktop; OpenAbstractions starts nothing and attaches once it listens")
-		} else if programRuns(h.install.Program) {
+			waited = append(waited, record.ChildPID)
+		} else if pids := programProcesses(h.install.Program); len(pids) > 0 {
 			h.setPhase('D', false)
 			say('D', "Comfy Desktop is open, so OpenAbstractions does not start ComfyUI beside it; it attaches once the person starts ComfyUI there")
+			waited = pids
 		} else {
 			break
 		}
-		select {
-		case <-ready.Done():
+		processes, release := openProcesses(waited)
+		_, err := waitAny(ready, nil, folders, processes)
+		release()
+		if err != nil {
 			if ctx.Err() != nil {
 				return nil
+			}
+			if ready.Err() == nil {
+				return fmt.Errorf("ComfyUI's report folder cannot be watched: %w", err)
 			}
 			if said == 'D' {
 				return errors.New("Comfy Desktop is open, but no ComfyUI install ran in it; start ComfyUI in Comfy Desktop, or close Comfy Desktop, then open it again")
 			}
 			return fmt.Errorf("ComfyUI did not report that it listens within %s", readyLimit)
-		case <-ticker.C:
 		}
 	}
 	launch, err := chooseDesktopLaunch(h.folders.Local, state, h.install.Base, programVersion(h.install.Program))
@@ -153,6 +198,15 @@ func desktopRunning(state string, inst desktopInstallation) bool {
 	return ok
 }
 
+// desktopRunsInstallNow is Comfy Desktop's live process of the install,
+// when its installation is known.
+func desktopRunsInstallNow(state string, inst desktopInstallation, instErr error) (desktopProcRecord, bool) {
+	if instErr != nil {
+		return desktopProcRecord{}, false
+	}
+	return desktopRunsInstall(state, inst, liveProcess, nil)
+}
+
 // launchDesktopProgram is the person's start: Comfy Desktop opens, and the
 // connector attaches once the person starts ComfyUI in it.
 func (h *host) launchDesktopProgram(ctx context.Context, started func()) error {
@@ -161,7 +215,10 @@ func (h *host) launchDesktopProgram(ctx context.Context, started func()) error {
 	if err := h.startDesktop(); err != nil {
 		return fmt.Errorf("ComfyUI could not be started: %w", err)
 	}
-	r, err := h.waitListening(ctx, nil, nil, h.desktopWatch(launched))
+	watching, stopWatching := context.WithCancel(ctx)
+	go h.watchDesktopIdle(watching, launched)
+	r, err := h.waitListening(ctx, nil, nil)
+	stopWatching()
 	if err != nil {
 		if ctx.Err() == nil && !h.installRunning() {
 			return errors.New("Comfy Desktop is open, but no ComfyUI install ran in it; start ComfyUI in Comfy Desktop, then open it again")
@@ -173,12 +230,12 @@ func (h *host) launchDesktopProgram(ctx context.Context, started func()) error {
 
 // runOwnedDesktop starts launch and serves it once it listens.
 func (h *host) runOwnedDesktop(ctx context.Context, launch desktopLaunch, started func()) error {
-	logFile := h.serverLogFile()
+	launchID := outputLaunchID()
 	h.events.log(nativeLevelInfo, fmt.Sprintf("ComfyUI's server is starting with Comfy Desktop's command (%s): %s %s",
-		launch.Source, launch.Program, strings.Join(launch.Args, " ")), map[string]string{"log": logFile})
+		launch.Source, launch.Program, strings.Join(launch.Args, " ")), map[string]string{"output.launch": launchID})
 	stopKey := agentStopKey()
 	launch.Env = mergeEnvironment(launch.Env, []string{agentStopEnvironment + "=" + stopKey})
-	srv, err := startDesktopServer(launch, logFile)
+	srv, err := startDesktopServer(launch, launchID, h.recordWriter(), func(warning string) { h.events.log(nativeLevelWarn, warning, nil) })
 	if err != nil {
 		return fmt.Errorf("ComfyUI's server could not be started: %w", err)
 	}
@@ -197,7 +254,20 @@ func (h *host) runOwnedDesktop(ctx context.Context, launch desktopLaunch, starte
 		return ok && parent == srv.launcher.PID
 	}
 	began := time.Now()
-	r, err := h.waitListening(ctx, srv.exited, owned, func() { h.setPhase(srv.log.phase(), false) })
+	// The phase follows the server's output as each mark appears.
+	following, stopFollowing := context.WithCancel(ctx)
+	go func() {
+		for {
+			h.setPhase(srv.log.phase(), false)
+			select {
+			case <-srv.log.changed:
+			case <-following.Done():
+				return
+			}
+		}
+	}()
+	r, err := h.waitListening(ctx, srv.exited, owned)
+	stopFollowing()
 	if err != nil {
 		if ctx.Err() != nil {
 			// The server keeps running; the next open attaches to it.
@@ -205,9 +275,10 @@ func (h *host) runOwnedDesktop(ctx context.Context, launch desktopLaunch, starte
 		}
 		cause := err.Error()
 		reason := "desktop:listener_timeout"
+		var removeErr error
 		select {
 		case <-srv.exited:
-			removeStarted(h.folders.Local, rec)
+			removeErr = removeStarted(h.folders.Local, rec)
 			reason = "desktop:early_exit"
 			cause = "ComfyUI's server exited"
 			if line := srv.log.lastLine(); line != "" {
@@ -216,8 +287,8 @@ func (h *host) runOwnedDesktop(ctx context.Context, launch desktopLaunch, starte
 		default:
 		}
 		h.setCause(reason)
-		h.events.log(nativeLevelError, cause, map[string]string{"log": logFile})
-		return errors.New(cause)
+		h.events.log(nativeLevelError, cause, map[string]string{"output.launch": launchID})
+		return errors.Join(errors.New(cause), removeErr)
 	}
 	h.events.log(nativeLevelInfo, fmt.Sprintf("ComfyUI's server listens on 127.0.0.1:%d, %d s after the start", r.Port, int(time.Since(began).Seconds())), nil)
 	previous := rec
@@ -236,9 +307,10 @@ func (h *host) runOwnedDesktop(ctx context.Context, launch desktopLaunch, starte
 
 // serveOwnedDesktop serves OA's server of a Comfy Desktop install until it
 // exits or ctx ends; it keeps running when ctx ends. Its page is the browser
-// graph page. When Comfy Desktop starts the install, the server is asked to
-// stop once idle and the connector attaches to Desktop's.
-func (h *host) serveOwnedDesktop(ctx context.Context, r listening, rec startedRecord, srv *ownedServer, started func()) error {
+// graph page. When Comfy Desktop starts the install, the connector tells the
+// node over the node channel: the server ends once its queue is empty, and
+// the connector attaches to Desktop's.
+func (h *host) serveOwnedDesktop(ctx context.Context, r listening, rec startedRecord, srv *ownedServer, started func()) (err error) {
 	process, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(r.PID))
 	if err != nil {
 		return fmt.Errorf("the listening ComfyUI process %d: %w", r.PID, err)
@@ -275,7 +347,7 @@ func (h *host) serveOwnedDesktop(ctx context.Context, r listening, rec startedRe
 	}
 	var takeover time.Time
 	var checked time.Time
-	stopRefused := false
+	stopRefused, told, asked := false, false, false
 	exited := false
 	for !exited {
 		event, err := windows.WaitForSingleObject(process, 500)
@@ -306,26 +378,27 @@ func (h *host) serveOwnedDesktop(ctx context.Context, r listening, rec startedRe
 		}
 		if takeover.IsZero() {
 			if _, ok := desktopRunsInstall(state, inst, liveProcess, ours); ok {
-				created, alive := liveProcess(r.PID)
-				if !alive {
-					continue
-				}
-				target := startedProcess{PID: r.PID, Created: strconv.FormatUint(created, 10)}
-				requested := time.Now()
-				if err := requestStop(ctx, h.folders.Local, rec, target, requested); err != nil {
-					stopRefused = true
-					h.events.log(nativeLevelWarn, "the stop request could not be written: "+err.Error(), nil)
-					continue
-				}
-				takeover = requested
+				takeover = time.Now()
 				h.events.log(nativeLevelInfo, "Comfy Desktop started this ComfyUI; OpenAbstractions stops its own server once its queue is empty", nil)
 			}
-		} else if time.Since(takeover) > startedStopGrace {
+		}
+		if takeover.IsZero() {
+			continue
+		}
+		if !told {
+			// The node drains its queue and ends ComfyUI; a node that did
+			// not answer is told again on the next check.
+			if told = h.requestTakeover(r.PID); !told && !asked {
+				h.events.log(nativeLevelWarn, "ComfyUI's node did not accept Comfy Desktop's takeover; OpenAbstractions asks again on each check", nil)
+			}
+			asked = true
+		}
+		if time.Since(takeover) > startedStopGrace {
 			err := supervision.ForceStopStartRecord(ctx, startedFile(h.folders.Local, comfyApplication),
-				stopFile(h.folders.Local, comfyApplication), supervision.StartRecord(rec), stopRecorded)
+				supervision.StartRecord(rec), stopRecorded)
 			if err != nil {
 				stopRefused = true
-				h.events.log(nativeLevelWarn, "the stop request could not be confirmed: "+err.Error(), nil)
+				h.events.log(nativeLevelWarn, "the server OpenAbstractions started could not be stopped: "+err.Error(), nil)
 			}
 		}
 	}
@@ -336,8 +409,14 @@ func (h *host) serveOwnedDesktop(ctx context.Context, r listening, rec startedRe
 	h.headless.Store(false)
 	var code uint32
 	_ = windows.GetExitCodeProcess(process, &code)
-	stopped := supervision.HasStartStopRequest(stopFile(h.folders.Local, comfyApplication), supervision.StartRecord(rec))
-	removeStarted(h.folders.Local, rec)
+	// A stop the node accepted (an agent's, the person's or Desktop's
+	// takeover) ends the server as asked, whatever its exit code.
+	stopped := h.takeStopAccepted(r.PID)
+	// A record that cannot be removed reaches the caller with every outcome
+	// below, Desktop's takeover included.
+	if removeErr := removeStarted(h.folders.Local, rec); removeErr != nil {
+		defer func() { err = errors.Join(err, removeErr) }()
+	}
 	tookOver := !takeover.IsZero()
 	if !tookOver && !stopped && code != 0 && instErr == nil {
 		// Desktop's "Stop process and retry" ends OA's server, then starts its own.
@@ -366,8 +445,6 @@ func (h *host) serveOwnedDesktop(ctx context.Context, r listening, rec startedRe
 		if line := srv.log.lastLine(); line != "" {
 			cause += ": " + line
 		}
-	} else if line := newServerLog(h.serverLogFile()).lastLine(); line != "" {
-		cause += ": " + line
 	}
 	h.setCause("desktop:server_exit")
 	h.events.log(nativeLevelError, cause, nil)

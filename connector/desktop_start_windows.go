@@ -3,16 +3,13 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unsafe"
 
@@ -34,7 +31,8 @@ import (
 //   - Otherwise the connector starts the install's server headless with
 //     Desktop's command, in a job object without kill-on-close, outside the
 //     connector's job: it outlives the connector and a runtime restart. Its
-//     output goes to OA's server log, the launcher and server are recorded
+//     output becomes OA logging records (output_relay_windows.go), the
+//     launcher and server are recorded
 //     by PID and creation time (started.go), and the phases read L
 //     launching, K loading custom nodes, W listening, then R once the
 //     connector serves it.
@@ -112,16 +110,20 @@ func programVersion(program string) string {
 }
 
 // programRuns is whether a process runs program, compared without case.
-func programRuns(program string) bool {
+func programRuns(program string) bool { return len(programProcesses(program)) > 0 }
+
+// programProcesses are the processes that run program.
+func programProcesses(program string) []int {
 	if program == "" {
-		return false
+		return nil
 	}
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		return false
+		return nil
 	}
 	defer windows.CloseHandle(snapshot)
 	name := strings.ToLower(filepath.Base(program))
+	var pids []int
 	var entry windows.ProcessEntry32
 	entry.Size = uint32(unsafe.Sizeof(entry))
 	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
@@ -129,10 +131,10 @@ func programRuns(program string) bool {
 			continue
 		}
 		if image, ok := (windowsProcesses{}).image(int(entry.ProcessID)); ok && strings.EqualFold(filepath.Clean(image), filepath.Clean(program)) {
-			return true
+			pids = append(pids, int(entry.ProcessID))
 		}
 	}
-	return false
+	return pids
 }
 
 // ownedServer is a server the connector started.
@@ -142,27 +144,27 @@ type ownedServer struct {
 	exited   chan struct{}
 	code     uint32
 	log      *serverLog
+	output   *serverOutput
 }
 
 // startDesktopServer starts the selected backend in a retained supervision job.
-// Its output goes to logFile.
-func startDesktopServer(launch desktopLaunch, logFile string) (*ownedServer, error) {
-	if err := os.MkdirAll(filepath.Dir(logFile), 0o700); err != nil {
-		return nil, err
-	}
-	out, err := os.OpenFile(logFile, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+// Its output becomes OA logging records of launchID (output_relay_windows.go);
+// write carries them when the relay cannot start, and warn reports that.
+func startDesktopServer(launch desktopLaunch, launchID string, write recordWriter, warn func(string)) (*ownedServer, error) {
+	output, err := startServerOutput(launch.Program, launchID, write, warn)
 	if err != nil {
 		return nil, err
 	}
-	defer out.Close()
 	process, err := supervision.StartRetained(context.Background(), supervision.Options{
 		Executable: launch.Program, Args: launch.Args, Dir: launch.Dir,
-		Env: mergeEnvironment(os.Environ(), launch.Env), Stdout: out, Stderr: out,
+		Env: mergeEnvironment(os.Environ(), launch.Env), Stdout: output.stdout, Stderr: output.stderr,
 	})
+	output.started()
 	if err != nil {
+		output.close()
 		return nil, fmt.Errorf("start ComfyUI's server outside the connector job: %w", err)
 	}
-	s := &ownedServer{process: process, exited: make(chan struct{}), log: newServerLog(logFile)}
+	s := &ownedServer{process: process, exited: make(chan struct{}), log: output.log, output: output}
 	created := windows.NsecToFiletime(process.Started().UnixNano())
 	filetime := uint64(created.HighDateTime)<<32 | uint64(created.LowDateTime)
 	s.launcher = startedProcess{PID: process.PID(), Created: strconv.FormatUint(filetime, 10)}
@@ -177,8 +179,11 @@ func startDesktopServer(launch desktopLaunch, logFile string) (*ownedServer, err
 	return s, nil
 }
 
+// close releases the server's job and stops reading its output's echo; the
+// server and the relay keep running.
 func (s *ownedServer) close() {
 	s.process.Release()
+	s.output.close()
 }
 
 // mergeEnvironment is base with set's variables replacing those of the same
@@ -199,91 +204,6 @@ func mergeEnvironment(base, set []string) []string {
 		}
 	}
 	return append(out, set...)
-}
-
-// serverLog follows the started server's output file: its phase and its
-// last line.
-type serverLog struct {
-	file string
-	mu   sync.Mutex
-	read int64
-	last string
-	seen map[string]bool
-}
-
-func newServerLog(file string) *serverLog { return &serverLog{file: file, seen: map[string]bool{}} }
-
-// serverMarks are the output lines each phase starts with.
-var serverMarks = map[string][]string{
-	"custom_nodes": {"Prestartup times for custom nodes", "Total VRAM", "custom_nodes", "Import times for custom nodes"},
-	"listening":    {"Starting server", "To see the GUI go to"},
-}
-
-// poll reads the output written since the last poll, at most 1 MiB.
-func (l *serverLog) poll() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	f, err := os.Open(l.file)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	if _, err := f.Seek(l.read, io.SeekStart); err != nil {
-		return
-	}
-	chunk, _ := io.ReadAll(io.LimitReader(f, 1<<20))
-	end := bytes.LastIndexByte(chunk, '\n')
-	if end < 0 {
-		return
-	}
-	l.read += int64(end + 1)
-	for _, line := range strings.Split(string(chunk[:end]), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		l.last = line
-		for phase, marks := range serverMarks {
-			for _, mark := range marks {
-				if strings.Contains(line, mark) {
-					l.seen[phase] = true
-				}
-			}
-		}
-	}
-}
-
-// phase is L, K or W from the output so far.
-func (l *serverLog) phase() byte {
-	l.poll()
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	switch {
-	case l.seen["listening"]:
-		return 'W'
-	case l.seen["custom_nodes"]:
-		return 'K'
-	}
-	return 'L'
-}
-
-// lastLine is the output's last line, at most 400 bytes; the partial line
-// at the end counts once the server has exited.
-func (l *serverLog) lastLine() string {
-	l.poll()
-	l.mu.Lock()
-	last := l.last
-	l.mu.Unlock()
-	if raw, err := readBounded(l.file, 8<<20); err == nil {
-		if tail := strings.TrimSpace(string(raw[min(int(l.read), len(raw)):])); tail != "" {
-			lines := strings.Split(tail, "\n")
-			last = strings.TrimSpace(lines[len(lines)-1])
-		}
-	}
-	if len(last) > 400 {
-		last = last[:400]
-	}
-	return last
 }
 
 // stopRecorded stops each recorded process that still runs with its recorded

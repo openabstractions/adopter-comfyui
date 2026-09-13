@@ -45,12 +45,24 @@ import (
 // cardResource is the resource ComfyUI's weights take.
 const cardResource = "card:0"
 
-// cardLoadBudget bounds one card_load: the holders' wait plus the busy
-// retries the holder makes while a prompt elsewhere finishes.
+// cardLoadBudget bounds one card_load or prompt_begin whose line carries no
+// timeout_ms: the holders' wait plus the busy retries the holder makes while
+// a prompt elsewhere finishes. A line that carries one is answered within it.
 var cardLoadBudget = 120 * time.Second
 
-// cardFreeBudget bounds the wait for the pack to free one model.
+// cardFreeBudget bounds the wait for the pack to free one model. A yield
+// carries no caller deadline into Stop; the free request names this wait to
+// the pack as within_ms, so the pack's own wait comes from here.
 var cardFreeBudget = 30 * time.Second
+
+// lineContext is ctx when its line carried a deadline, and ctx bounded by
+// cardLoadBudget when it did not.
+func lineContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, cardLoadBudget)
+}
 
 // cardHolderWait is the holder's Acquire wait.
 var cardHolderWait = 45 * time.Second
@@ -64,6 +76,9 @@ const cardNameLimit = 256
 type cardFree struct {
 	Request int64  `json:"request"`
 	Name    string `json:"name"`
+	// WithinMs is how long the broker waits for the answer
+	// (cardFreeBudget); the pack frees within it.
+	WithinMs int64 `json:"within_ms"`
 }
 
 // cardModel is one model ComfyUI loaded under a lease.
@@ -118,6 +133,14 @@ type cardBroker struct {
 	told     []string
 	notify   chan struct{}
 	stopping chan struct{}
+	onError  func(error)
+}
+
+// report hands err to the broker's error sink.
+func (b *cardBroker) report(err error) {
+	if err != nil && b.onError != nil {
+		b.onError(err)
+	}
 }
 
 // cardLeases taps the lease calls: an Observe page names each request's
@@ -151,7 +174,7 @@ func newCardBroker(leases holder.Leases, onError func(error)) (*cardBroker, erro
 	}
 	b := &cardBroker{loading: map[string]bool{}, models: map[string]*cardModel{}, titles: map[string]string{},
 		byLease: map[string]string{}, asks: map[string]res.YieldRequest{}, answers: map[int64]chan bool{},
-		notify: make(chan struct{}, 1), stopping: make(chan struct{})}
+		notify: make(chan struct{}, 1), stopping: make(chan struct{}), onError: onError}
 	b.leases = cardLeases{Leases: leases, broker: b}
 	h, err := holder.New(holder.Options{Leases: b.leases, Resource: cardResource, Idle: cardIdle, Wait: cardHolderWait,
 		InFlight: b.inFlight, OnError: onError, Label: b.label})
@@ -208,7 +231,7 @@ func (b *cardBroker) inFlight(name string) int {
 func (b *cardBroker) free(name string) bool {
 	b.mu.Lock()
 	b.next++
-	request := cardFree{Request: b.next, Name: name}
+	request := cardFree{Request: b.next, Name: name, WithinMs: cardFreeBudget.Milliseconds()}
 	answer := make(chan bool, 1)
 	b.answers[request.Request] = answer
 	b.pending = append(b.pending, request)
@@ -369,11 +392,11 @@ func (b *cardBroker) load(ctx context.Context, request map[string]json.RawMessag
 		}
 		b.mu.Unlock()
 	}()
-	ctx, cancel := context.WithTimeout(ctx, cardLoadBudget)
+	ctx, cancel := lineContext(ctx)
 	defer cancel()
 	model := &cardModel{broker: b, name: name, gone: make(chan struct{})}
 	err = b.holder.Ensure(ctx, name, func() (holder.Component, error) {
-		return holder.Component{Amount: bytes, Start: func() (holder.Owned, error) {
+		return holder.Component{Amount: bytes, Start: func(context.Context) (holder.Owned, error) {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -418,19 +441,23 @@ func (b *cardBroker) unloaded(name string) {
 }
 
 // begin counts a prompt and holds it back while a yield runs on any model
-// (holder.Pass), so a yield happens between prompts.
+// (holder.Pass), so a yield happens between prompts. A wait that ends before
+// a yield finished starts the prompt anyway (the broker fails open), and the
+// answer says so: held false, with the reason the pack logs.
 func (b *cardBroker) begin(ctx context.Context) (map[string]any, bool, error) {
 	b.mu.Lock()
 	b.running++
 	b.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, cardLoadBudget)
+	ctx, cancel := lineContext(ctx)
 	defer cancel()
 	for _, name := range b.holder.Residents() {
 		if err := b.holder.Pass(ctx, name); err != nil {
-			break
+			reason := oneSentence(fmt.Sprintf("the prompt started while OpenAbstractions freed %s: %v", name, err))
+			b.report(errors.New(reason))
+			return map[string]any{"held": false, "reason": reason}, true, nil
 		}
 	}
-	return map[string]any{}, true, nil
+	return map[string]any{"held": true}, true, nil
 }
 
 // wait returns the free requests and sentences pending, waiting up to max

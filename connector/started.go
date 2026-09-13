@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"time"
@@ -25,13 +27,13 @@ import (
 // (serve/application_owned_start_record.go); the Panel joins the two through
 // the launcher's parent, and the Apps page shows the line "ComfyUI is
 // running (started by OpenAbstractions for OpenCode)" with Stop while a
-// recorded process lives (monitor/app_started.go). Stop writes <application>.stop beside it,
-// with the launcher's occurrence and the target processes' PID and creation
-// times. The node pack in the named
-// process ends ComfyUI once its queue is empty (node/oa_listening.py), and
-// after startedStopGrace the Panel stops each recorded process by PID. The
-// connector writes the same request when Comfy Desktop takes the install
-// over. No agent tool writes it.
+// recorded process lives (monitor/app_started.go). Stop calls backend.stop
+// as the person (the call's by_person mark), and the connector tells the node over
+// the node channel. When Comfy Desktop takes the install over, the connector
+// sends the node its takeover over that channel. The node pack ends ComfyUI once its queue is empty
+// (node/oa_listening.py AgentStop). After startedStopGrace the Panel, or the
+// connector after a takeover, stops each recorded process by PID. The record
+// is the only file in the started folder.
 
 // startedStopGrace bounds the wait for the current prompt before a stop by PID.
 var startedStopGrace = 5 * time.Minute
@@ -45,10 +47,6 @@ func startedFolder(local string) string {
 
 func startedFile(local, application string) string {
 	return filepath.Join(startedFolder(local), application+".json")
-}
-
-func stopFile(local, application string) string {
-	return filepath.Join(startedFolder(local), application+".stop")
 }
 
 func writeStarted(local string, r startedRecord) error {
@@ -70,17 +68,16 @@ func (r startedRecord) names(pid int, created string) bool {
 	return slices.Contains(r.Processes, startedProcess{PID: pid, Created: created})
 }
 
-// removeStarted removes the record and its stop request while the record is
-// still the selected launcher and server occurrence.
-func removeStarted(local string, selected startedRecord) {
-	_ = supervision.PruneStartRecord(context.Background(), startedFile(local, selected.Application),
-		stopFile(local, selected.Application), supervision.StartRecord(selected), nil)
-}
-
-// requestStop asks the node pack in each named process to end ComfyUI once
-// its queue is empty.
-func requestStop(ctx context.Context, local string, selected startedRecord, target startedProcess, now time.Time) error {
-	_, err := supervision.RequestStartStop(ctx, startedFile(local, selected.Application), stopFile(local, selected.Application),
-		supervision.StartRecord(selected), target, now)
-	return err
+// removeStarted removes the record while it is still the selected launcher
+// and server occurrence. A record that names
+// another occurrence, or none, belongs to a later start and stays. Any other
+// failure returns with its cause, and the record stays for the Panel's
+// liveness check.
+func removeStarted(local string, selected startedRecord) error {
+	err := supervision.PruneStartRecord(context.Background(), startedFile(local, selected.Application),
+		supervision.StartRecord(selected), nil)
+	if err == nil || errors.Is(err, supervision.ErrStartChanged) {
+		return nil
+	}
+	return fmt.Errorf("the record of the server OpenAbstractions started could not be removed: %w", err)
 }

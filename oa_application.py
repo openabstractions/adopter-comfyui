@@ -49,7 +49,7 @@ def _configured_user_directory(user_directory=None, local_app_data=None):
 def _facade_applications():
     from abstraction.facade import Scope
     from abstraction.facade.client import Machine
-    return Machine(timeout=CALL_TIMEOUT_SECONDS, library=oa_route and oa_route.library()).resolve_applications(
+    return Machine(timeout=CALL_TIMEOUT_SECONDS, library=oa_route and oa_route.library()).resolve_applications_v2(
         scope=Scope.LOCAL)
 
 

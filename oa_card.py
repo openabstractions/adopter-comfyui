@@ -251,12 +251,26 @@ def _cancel_pending_waits():
             LOG.warning("[abstraction] card wait cancellation signal failed: %r", error)
 
 
-def _progress(message):
-    """Show the current card admission state in ComfyUI's executing node."""
+_EXECUTING = object()
+
+
+def _executing_node():
+    """The id of ComfyUI's executing node in this thread, or None."""
     try:
         from comfy_execution.utils import get_executing_context
         context = get_executing_context()
-        node_id = getattr(context, "node_id", None) if context is not None else None
+        return getattr(context, "node_id", None) if context is not None else None
+    except Exception as error:
+        LOG.debug("[abstraction] executing node unavailable: %r", error)
+        return None
+
+
+def _progress(message, node_id=_EXECUTING):
+    """Show the current card admission state in ComfyUI's executing node, or
+    in node_id when another thread reports for it."""
+    try:
+        if node_id is _EXECUTING:
+            node_id = _executing_node()
         import server
         prompt_server = getattr(server.PromptServer, "instance", None)
         send = getattr(prompt_server, "send_progress_text", None)
@@ -292,6 +306,7 @@ def _wait_ms():
 
 
 WAITING_HELD_BY = "card:held_by:"
+WAITING_ANOTHER_APP = WAITING_HELD_BY + "another-app"
 
 
 def waiting_sentence(word):
@@ -304,6 +319,10 @@ def waiting_sentence(word):
     """
     if not word:
         return ""
+    if word == "model:loading":
+        return "Loading the model."
+    if word == WAITING_ANOTHER_APP:
+        return "Waiting for another app to free the graphics card. OpenAbstractions shows which."
     if word.startswith(WAITING_HELD_BY) and len(word) > len(WAITING_HELD_BY):
         return "Waiting for the graphics card: held by %s." % word[len(WAITING_HELD_BY):]
     return "Waiting."
@@ -435,17 +454,98 @@ def _acquire_for_locked(path, cancellation, cancel_event):
         raise
 
 
+# ObservePending's largest wait (abstraction-resource RES-L8).
+MAX_OBSERVE_MS = 30000
+
+
+class _WaitingFollower:
+    """Prints the waiting word of this process's own pending AcquireRequest.
+
+    The word comes from leases@1 ObservePending on a second connection; the
+    service wakes the read when the word changes and when the request ends,
+    with no polling interval (RES-L8, P-J3a). stop() ends the following, and
+    no word is printed after it.
+    """
+
+    def __init__(self, request, deadline, wait_ms, node_id):
+        self.request, self._deadline, self._node = request, deadline, node_id
+        self._wait_ms = max(1, min(wait_ms, MAX_OBSERVE_MS))
+        self._lock = threading.Lock()
+        self._stopped = False
+        self.word = ""
+        self._cancellation = _new_cancellation()
+        self._thread = threading.Thread(target=self._run, name="oa-card-waiting", daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        try:
+            leases = _bind(self._deadline, self._cancellation)
+            observe = getattr(leases, "observe_pending", None)
+            revision = 1
+            while callable(observe):
+                reading = observe(self.request, revision, self._wait_ms)
+                if str(getattr(reading, "outcome", "")) != "waiting":
+                    return
+                self._report(getattr(reading, "word", "") or "")
+                revision = int(getattr(reading, "revision", revision))
+        except Exception as error:
+            # An older runtime's unknown_method and a stopped read both end
+            # here; the acquire itself carries the outcome.
+            LOG.debug("[abstraction] card wait word unavailable: %r", error)
+        finally:
+            self._cancellation.close()
+
+    def _report(self, word):
+        with self._lock:
+            if self._stopped or word == self.word:
+                return
+            self.word = word
+        if word:
+            _progress(waiting_sentence(word), self._node)
+
+    def stop(self):
+        """End the following; the word clears with the acquire's return."""
+        with self._lock:
+            self._stopped = True
+            self.word = ""
+        signal = getattr(self._cancellation, "signal", None)
+        if callable(signal):
+            signal()
+
+
+def _request_acquire(leases, request, amount, wait_ms):
+    """AcquireRequest under request, or Acquire on a runtime without it."""
+    acquire_request = getattr(leases, "acquire_request", None)
+    if callable(acquire_request):
+        try:
+            return acquire_request(request, RESOURCE, amount, wait_ms)
+        except Exception as error:
+            if str(getattr(error, "code", "")) != "unknown_method":
+                raise
+    return leases.acquire(RESOURCE, amount, wait_ms)
+
+
 def _acquire(amount, path, cancellation=None):
-    """One Acquire, with its asks logged and its refusal typed."""
+    """One Acquire, with its asks logged, its waiting word printed and its
+    refusal typed."""
     wait_ms = _wait_ms()
     deadline = time.monotonic() + CONTROL_BUDGET_SECONDS + wait_ms / 1000.0
     began = time.monotonic()
+    import secrets
+    request = "comfyui-" + secrets.token_hex(16)
+    follower = None
     try:
-        result = _bind(deadline, cancellation).acquire(RESOURCE, amount, wait_ms)
+        leases = _bind(deadline, cancellation)
+        if callable(getattr(leases, "observe_pending", None)):
+            follower = _WaitingFollower(request, deadline, wait_ms, _executing_node())
+        result = _request_acquire(leases, request, amount, wait_ms)
     except Exception as error:
         raise CardUnavailable(
             "%s was not loaded: abstraction.resource/leases@1 did not answer for %d bytes of %s: %r" % (
                 os.path.basename(path) or path, amount, RESOURCE, error)) from error
+    finally:
+        if follower is not None:
+            follower.stop()
     took = time.monotonic() - began
     outcome = str(getattr(result, "outcome", ""))
     asked = list(getattr(result, "asked", ()) or ())

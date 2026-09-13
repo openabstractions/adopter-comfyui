@@ -325,14 +325,9 @@ async function loadSDK(root,descriptorPin) {
   return graph.promise;
 }
 function abort(signal) { if (signal?.aborted) throw signal.reason ?? new Error('OA backend waiting cancelled; saved work retained'); }
-async function pause(signal) {
-  abort(signal);
-  await new Promise((resolve,reject)=>{
-    const stop=()=>{clearTimeout(timer);signal.removeEventListener('abort',stop);reject(signal.reason ?? new Error('waiting cancelled'));};
-    const timer=setTimeout(()=>{signal?.removeEventListener('abort',stop);resolve();},250);
-    signal?.addEventListener('abort',stop,{once:true}); if (signal?.aborted) stop();
-  });
-}
+// One FollowWork read waits at most this long for the download to change
+// (JOB-N2's bound); the call's own budget is the binding's call budget on top.
+const FOLLOW_WAIT_MS=30000;
 function savedBinding(binding,contract,sdk) {
   sdk.facade.validateReference({capability:'abstraction.job',contracts:[contract],guarantees:sdk.jobs.admissionGuarantees,scope:'local'},
     {status:'resolved',reference:binding.reference});
@@ -403,24 +398,39 @@ async function acquirePart({resource,part,record,sdk,cacheRoot,cacheGuard,saveWo
   } else {
     const submission={...sdk.jobs.newSubmission(),identity,kind:'download',spec,requiredGuarantees:[...sdk.jobs.admissionGuarantees],label:'ComfyUI AMD backend: '+part.name};
     try { accepted=await client.submit(submission); }
-    catch (error) { abort(signal); accepted=await client.reconcile(identity); }
+    catch (error) {
+      // A defect in this process sent nothing: it reaches the caller as it is.
+      if (error instanceof TypeError || error instanceof RangeError || error instanceof ReferenceError || error instanceof SyntaxError) throw error;
+      // A lost reply or a failed call may still have been accepted: the
+      // saved identity is read back, and the cause is logged.
+      console.warn(`OA backend: submit for ${part.name} ended without an answer (${error?.name}: ${error?.message}); reading the saved identity back`);
+      abort(signal);
+      accepted=await client.reconcile(identity);
+    }
   }
   if (accepted.outcome !== 'accepted') fail(`download acceptance ${accepted.outcome}; same saved work retained`);
   const receipt=checkReceipt(accepted.receipt,work,sdk.jobs.admissionGuarantees);
   if (!work.receipt) { work.receipt=receipt; await saveWork(structuredClone(record)); }
   const control=operations.client(sdk.jobs.OperationControlClient);
+  // FollowWork answers at each change of state or progress, and after
+  // FOLLOW_WAIT_MS without one; the next read carries the cursor it returned.
+  let after='';
   for (;;) {
     abort(signal);
-    const observed=await control.observeWork(identity);
+    const follow=operations.withWaiting({deadline:performance.now()+operations.waiting.timeout+FOLLOW_WAIT_MS,cancellation:signal});
+    const observed=await follow.client(sdk.jobs.OperationControlClient).followWork(identity,after,BigInt(FOLLOW_WAIT_MS));
     abort(signal);
-    if (observed.outcome !== 'observed' || !observed.snapshot) fail(`download observation ${observed.outcome}; saved work retained`);
+    if (observed.outcome === 'unchanged') { after=observed.next; continue; }
+    // A restarted provider answers gap; a fresh empty-cursor read starts over.
+    if (observed.outcome === 'gap') { after=''; continue; }
+    if (observed.outcome !== 'changed' || !observed.snapshot) fail(`download observation ${observed.outcome}; saved work retained`);
+    after=observed.next;
     const snapshot=observed.snapshot; checkReceipt(snapshot.receipt,work,sdk.jobs.admissionGuarantees);
     const done=Number(snapshot.progress?.done ?? 0n);
     onProgress?.({part:part.name,state:snapshot.state,done,total:part.bytes,
       percent:Math.max(0,Math.min(100,done/part.bytes*100)),status:`${part.name}: ${snapshot.state}`});
     if (['failed','cancelled'].includes(snapshot.state)) fail(`download ${snapshot.state}; explicit retry disposition required`);
     if (snapshot.state === 'complete') break;
-    await pause(signal);
   }
   const destination=under(cacheRoot,part.name);
   abort(signal); cacheGuard();

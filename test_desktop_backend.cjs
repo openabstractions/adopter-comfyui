@@ -121,7 +121,7 @@ function fixture(t,{multipart=false,unicode=false}={}) {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'oa-desktop-backend-'));
   const state={events:[],submissions:0,resolutions:0,reconciliations:0,links:0,children:[],helperChildren:[],saved:null,
     server:{principalKind:1,principal:'fixture-sid',program:'fixture-runtime'},window:{logicalOwner:'durable-owner',historyEpoch:'epoch-1'},
-    receipt:null,receipts:new Map(),observation:'complete',lostReply:false,unknown:false,listing:null,extractExtra:false,extractBad:false,afterChild:null};
+    receipt:null,receipts:new Map(),observation:'complete',follows:[],pages:[],lostReply:false,unknown:false,listing:null,extractExtra:false,extractBad:false,afterChild:null};
   const key='oaDesktopBackendFixture'+(++sequence); globalThis[key]=state;
   const hooks=[];
   t.after(()=>{
@@ -193,7 +193,8 @@ function fixture(t,{multipart=false,unicode=false}={}) {
       import {marker} from './transitive.js';s.transitiveMarker=marker;
       s.lateImport=specifier=>import(specifier);
       export function validateReference(request,result){const r=result.reference;if(result.status!=='resolved'||r.contract!==request.contracts[0]||r.scope!=='local'||!request.guarantees.every(x=>r.guarantees.includes(x)))throw Error('invalid fixture reference');return r;}
-      export class Binding {constructor(connector,endpoint,waiting,reference){this.connector=connector;this.endpoint=endpoint;this.waiting=waiting;this.reference=reference;}client(Client){return new Client(this);}}
+      export class Binding {constructor(connector,endpoint,waiting,reference){this.connector=connector;this.endpoint=endpoint;this.waiting=waiting;this.reference=reference;}client(Client){return new Client(this);}
+        withWaiting({deadline=null,cancellation=null}={}){return new Binding(this.connector,this.endpoint,{...this.waiting,deadline,cancellation},this.reference);}}
       export class Machine {constructor(endpoint,options){this.connector=options.connector;}async resolveService(contract,options){s.resolutions++;const reference={provider:'fixture-provider',capability:'abstraction.job',contract,guarantees:options.guarantees,scope:'local',transport:'local',endpoint:'fixture-endpoint'};return new Binding(this.connector,reference.endpoint,{timeout:1000,maxFrame:1048576,server:s.server},reference);}}
     `,
     'node_modules/@openabstractions/job-acceptance/js/abstraction/job/acceptance/index.mjs':prefix+`
@@ -207,13 +208,20 @@ function fixture(t,{multipart=false,unicode=false}={}) {
           const spec=s.decodeSpec?s.decodeSpec(value.spec):JSON.parse(Buffer.from(value.spec)),name=spec.sources[0].locator.split('/').at(-1);if(String(spec.artifact.size)!==String(s.partBytes[name].length)||spec.sources[0].scheme!=='https'||spec.sources[0].credential!=='')throw Error('wrong encoded request');
           if(!s.receipts.has(value.identity.key))s.receipts.set(value.identity.key,{identity:value.identity,logicalOwner:s.window.logicalOwner,operationId:'operation-'+s.receipts.size,acceptedGuarantees:admissionGuarantees});
           s.receipt=s.receipts.get(value.identity.key);
-          if(s.lostReply){s.lostReply=false;throw Error('lost reply');}return accepted(value.identity);}
+          if(s.lostReply){s.lostReply=false;throw Error('lost reply');}if(s.submitDefect)throw new TypeError('fixture defect');return accepted(value.identity);}
         async reconcile(identity){this.binding.connector.connect();s.events.push('reconcile');s.reconciliations++;return accepted(identity);}
         async cancelWork(){throw Error('wait cancellation must not cancel work');}
       }
       export class OperationControlClient {
         constructor(binding){this.binding=binding;}
-        async observeWork(identity){this.binding.connector.connect();s.events.push('observe');s.onObserve?.();return {outcome:'observed',snapshot:{receipt:s.receipts.get(identity.key),state:s.observation,progress:{done:BigInt(s.archiveRaw.length)}}};}
+        async observeWork(){throw Error('the download is followed, never observed once per tick');}
+        async followWork(identity,after,waitMs){this.binding.connector.connect();s.events.push('follow');
+          if(typeof waitMs!=='bigint'||waitMs<1n||waitMs>30000n)throw RangeError('wait_ms outside 1..30000');
+          if(!(this.binding.waiting.deadline>performance.now()+Number(waitMs)))throw Error('call deadline shorter than the wait');
+          s.follows.push({after,waitMs});s.onObserve?.();
+          const snapshot=(state,done)=>({receipt:s.receipts.get(identity.key),state,progress:{done:BigInt(done)}});
+          const page=s.pages.shift();if(page)return page(snapshot,after);
+          return {outcome:'changed',next:'cursor-'+s.follows.length,mechanism:'native',snapshot:snapshot(s.observation,s.archiveRaw.length)};}
         async linkResult(identity,destination){this.binding.connector.connect();s.links++;s.events.push('link');fsWrite(destination);return {outcome:'linked'};}
       }
       function fsWrite(destination){s.link(destination);}
@@ -386,6 +394,12 @@ test('lost submit reply reconciles original identity with no replacement provide
   assert.equal(f.state.submissions,1);assert.equal(f.state.reconciliations,1);assert.equal(f.state.resolutions,2);
 });
 
+test('a submit defect reaches the caller and reconciles nothing',async t=>{
+  const f=fixture(t);f.state.submitDefect=true;
+  await assert.rejects(f.bridge.installBackend(f.options),error=>error instanceof TypeError&&/fixture defect/.test(error.message));
+  assert.equal(f.state.submissions,1);assert.equal(f.state.reconciliations,0);
+});
+
 test('ordered multipart bytes preserve logical archive identity and first-volume child input',async t=>{
   const f=fixture(t,{multipart:true});await f.bridge.installBackend(f.options);
   assert.equal(f.state.submissions,2);assert.equal(f.state.links,2);
@@ -426,6 +440,26 @@ test('wait cancellation retains accepted work and does not cancel shared job',as
   await assert.rejects(f.bridge.installBackend({...f.options,signal:controller.signal}),/window wait stopped/);
   f.state.onObserve=null;f.state.observation='complete';await f.bridge.installBackend({...f.options,work:f.state.saved});
   assert.equal(f.state.submissions,1);assert.equal(f.state.reconciliations,1);assert.equal(f.state.links,1);
+});
+
+test('the download is followed with one long-poll per change and its returned cursor',async t=>{
+  const f=fixture(t),progress=[],total=f.state.archiveRaw.length,half=Math.floor(total/2);
+  const changed=(next,state,done)=>snapshot=>({outcome:'changed',next,mechanism:'native',snapshot:snapshot(state,done)});
+  f.state.pages=[changed('c1','queued',0),changed('c2','running',half),
+    ()=>({outcome:'unchanged',next:'c2',mechanism:'native'}),
+    ()=>({outcome:'gap',next:'c2',mechanism:'native'}),
+    changed('c3','running',half),changed('c4','complete',total)];
+  await f.bridge.installBackend({...f.options,onProgress:p=>progress.push(p)});
+  assert.deepEqual(f.state.follows.map(x=>x.after),['','c1','c2','c2','','c3']);
+  assert.ok(f.state.follows.every(x=>x.waitMs===30000n));
+  assert.deepEqual(progress.map(p=>[p.state,p.done]),[['queued',0],['running',half],['running',half],['complete',total]]);
+  assert.equal(f.state.links,1);
+});
+
+test('a follow outcome without a snapshot reaches the caller and keeps saved work',async t=>{
+  const f=fixture(t);f.state.pages=[()=>({outcome:'unsupported',next:'',mechanism:'native'})];
+  await assert.rejects(f.bridge.installBackend(f.options),/download observation unsupported; saved work retained/);
+  assert.equal(f.state.links,0);assert.ok(f.state.saved.parts['backend.7z'].receipt);
 });
 
 test('cancellation arriving with complete observation does not start result linking',async t=>{

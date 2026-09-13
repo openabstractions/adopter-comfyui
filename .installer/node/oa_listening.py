@@ -1,6 +1,7 @@
 """This ComfyUI's report to its OpenAbstractions connector, and OA's picture models.
 
-report() waits in a thread until ComfyUI's server listens, then writes
+report() writes, once ComfyUI's server listens (PromptServer.start_multi_address
+returned),
 
     %LOCALAPPDATA%\\OpenAbstractions\\ComfyUI\\listening.json
     {"pid": <this process>, "port": <its port>, "base": <this ComfyUI's folder>,
@@ -13,15 +14,9 @@ the reported folder is its own. The report is removed when ComfyUI exits.
 add_model_folders() gives ComfyUI the picture-model folders OpenAbstractions
 Setup prepared: Setup names them in model-paths.json in the same folder, as
 one oa-models group of diffusion_models, text_encoders and vae folders
-(monitor/internal/setup/model_paths.go). Each folder is added to
+(Setup's model paths). Each folder is added to
 ComfyUI's own search paths with folder_paths.add_model_folder_path; no file of
 ComfyUI or of the person is written.
-
-Once the report is written, the same thread watches for OpenAbstractions' stop
-request, %LOCALAPPDATA%\\OpenAbstractions\\started\\comfyui.stop (the Apps page's
-Stop, or Comfy Desktop taking over a server OA started). A request that names
-this process ends ComfyUI once its prompt queue is empty
-(adopters/comfyui/connector/started.go).
 
 Standard library only; ComfyUI's own modules are imported when called; the report goes through the
 pack's pinned atomic-file owner (oa_interpreter._atomic_file_owner).
@@ -33,7 +28,6 @@ import logging
 import os
 import socket
 import threading
-import time
 
 LOG = logging.getLogger("openabstractions")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -42,10 +36,6 @@ MODEL_PATHS_NAME = "model-paths.json"
 MODEL_GROUP = "oa-models"
 MODEL_CATEGORIES = ("diffusion_models", "text_encoders", "vae")
 MODEL_PATHS_LIMIT = 64 * 1024
-POLL_SECONDS = 0.5
-STOP_NAME = "comfyui.stop"
-STOP_LIMIT = 16 * 1024
-STOP_POLL_SECONDS = 2.0
 
 
 def oa_folder(environ=None):
@@ -132,74 +122,30 @@ def _args():
         return None
 
 
-def stop_file(environ=None):
-    """OA's stop request for this app, or None without LOCALAPPDATA."""
-    folder = oa_folder(environ)
-    if folder is None:
-        return None
-    return os.path.join(os.path.dirname(folder), "started", STOP_NAME)
-
-
-# Requests older than this process's node pack are left from an earlier server.
-_LOADED_MS = int(time.time() * 1000)
-
-
-def process_filetime():
-    if os.name != "nt":
-        return None
-    import ctypes
-    from ctypes import wintypes
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.GetCurrentProcess.restype = wintypes.HANDLE
-    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
-    stamps = [wintypes.FILETIME() for _ in range(4)]
-    if not kernel.GetProcessTimes(kernel.GetCurrentProcess(), *(ctypes.byref(stamp) for stamp in stamps)):
-        return None
-    created = stamps[0]
-    return str((created.dwHighDateTime << 32) | created.dwLowDateTime)
-
-
-def stop_requested(path, pid=None, since_ms=None, created=None):
-    """Whether a fresh operator request names this PID and creation time."""
-    try:
-        with open(path, "rb") as stream:
-            raw = stream.read(STOP_LIMIT + 1)
-        if len(raw) > STOP_LIMIT:
+def queue_changes(server, callback):
+    """Call callback after each change of ComfyUI's prompt queue. PromptQueue
+    calls PromptServer.queue_updated under its mutex on every put, take and
+    task end, so callback only schedules work. False when this ComfyUI has
+    no queue_updated."""
+    hooks = getattr(server, "_openabstractions_queue_hooks", None)
+    if hooks is None:
+        original = getattr(server, "queue_updated", None)
+        if not callable(original):
             return False
-        request = json.loads(raw)
-    except (OSError, ValueError):
-        return False
-    if not isinstance(request, dict) or request.get("v") != 2:
-        return False
-    requested = request.get("requested_unix_ms")
-    if type(requested) is not int or requested < (_LOADED_MS if since_ms is None else since_ms):
-        return False
-    processes = request.get("processes")
-    created = process_filetime() if created is None else created
-    current = {"pid": os.getpid() if pid is None else pid, "created": created}
-    if not created or not isinstance(processes, list) or current not in processes:
-        return False
-    try:
-        with open(os.path.splitext(path)[0] + ".json", "rb") as stream:
-            raw = stream.read(STOP_LIMIT + 1)
-        record = json.loads(raw) if len(raw) <= STOP_LIMIT else None
-    except (OSError, ValueError):
-        return False
-    held = (record.get("processes") if isinstance(record, dict) and record.get("v") == 1
-            and record.get("application") == "comfyui" else None)
-    if (not isinstance(held, list) or not 0 < len(held) <= 8 or request.get("launcher") != held[0]
-            or current not in held):
-        return False
-    parts = []
-    for process in held:
-        if not isinstance(process, dict) or type(process.get("pid")) is not int or process["pid"] <= 0:
-            return False
-        birth = process.get("created")
-        if not isinstance(birth, str) or not 0 < len(birth) <= 20 or not birth.isascii() or not birth.isdecimal() or birth[0] == "0":
-            return False
-        parts.append(f"{process['pid']}:{birth}")
-    occurrence = "|".join(parts)
-    return request.get("occurrence") == occurrence
+        hooks = []
+
+        def queue_updated(*args, **kwargs):
+            result = original(*args, **kwargs)
+            for hook in list(hooks):
+                try:
+                    hook()
+                except Exception as error:  # a hook never breaks ComfyUI's queue
+                    LOG.warning("[openabstractions] a queue change was not followed: %r", error)
+            return result
+        server.queue_updated = queue_updated
+        server._openabstractions_queue_hooks = hooks
+    hooks.append(callback)
+    return True
 
 
 def queue_empty(server):
@@ -215,31 +161,56 @@ def queue_empty(server):
 
 
 class AgentStop:
-    """Cooperative stop on PromptServer's loop, bound to this connector launch."""
+    """Cooperative stop on PromptServer's loop for a server OpenAbstractions
+    started. A requested stop drains on each change of ComfyUI's prompt queue.
+
+    Its forms: "agent", an agent's backend.stop; "person", the person's Stop
+    in OA's Panel; "takeover", Comfy Desktop running this install now. An
+    agent's and the person's stop carry this launch's key. The takeover
+    carries none: a later connector that verified this process against OA's
+    start record sends it too. An agent's stop is refused while the person
+    uses ComfyUI, and it lapses when they start using it or its channel ends.
+    The person's stop and the takeover hold until the queue is empty."""
+
+    FORMS = ("agent", "person", "takeover")
 
     def __init__(self, server, key, exit=os._exit):
         self.server = server
         self.key = key
         self.exit = exit
         self.pending = None
+        self.checks = None
+        self.hooked = False
+        # held is the form of a pending stop that holds: "person" or "takeover".
+        self.held = ""
 
-    def request(self, key, bridge_live, person_page):
+    def request(self, key, bridge_live, person_page, form="agent"):
         import hmac
-        if (not self.key or not isinstance(key, str) or not key.isascii()
-                or not hmac.compare_digest(key, self.key) or not bridge_live()):
+        if form not in self.FORMS or not self.key or not bridge_live() or not self.ready():
             return "unavailable"
-        if not self.ready():
+        if form != "takeover" and (not isinstance(key, str) or not key.isascii()
+                                   or not hmac.compare_digest(key, self.key)):
             return "unavailable"
-        if self.in_use(person_page):
+        if form == "agent" and self.in_use(person_page):
             return "person_using"
-        if self.pending is None or not self.pending():
-            self.pending = bridge_live
-            self.server.loop.call_later(0.5, self.drain, bridge_live, person_page)
+        if self.pending is None or not self.held and not self.pending():
+            self.pending, self.checks = bridge_live, (bridge_live, person_page)
+        if form != "agent" and not self.held:
+            self.held = form
+        if not self.hooked:
+            self.hooked = queue_changes(self.server, lambda: self.server.loop.call_soon_threadsafe(self.changed))
+        self.server.loop.call_soon_threadsafe(self.changed)
         return "requested"
+
+    def changed(self):
+        """The queue changed: a pending stop drains once it is empty."""
+        if self.pending is not None and self.checks is not None:
+            self.drain(*self.checks)
 
     def ready(self):
         queue = getattr(self.server, "prompt_queue", None)
         return (isinstance(getattr(self.server, "sockets", None), dict)
+                and callable(getattr(self.server, "queue_updated", None))
                 and hasattr(getattr(queue, "mutex", None), "__enter__")
                 and callable(getattr(queue, "get_tasks_remaining", None)))
 
@@ -249,86 +220,62 @@ class AgentStop:
     def drain(self, bridge_live, person_page):
         if self.pending is not bridge_live:
             return
-        if not bridge_live() or not self.ready() or self.in_use(person_page):
-            self.pending = None
+        if not self.ready() or not self.held and (not bridge_live() or self.in_use(person_page)):
+            self.pending, self.held = None, ""
             return
         queue = self.server.prompt_queue
         with queue.mutex:
             if queue_empty(self.server):
-                LOG.info("[openabstractions] ComfyUI stops after draining the queue for its starter")
+                LOG.info("[openabstractions] ComfyUI stops after draining the queue for %s", {
+                    "person": "the person's Stop", "takeover": "Comfy Desktop"}.get(self.held, "its starter"))
                 self.exit(0)
-                self.pending = None
-                return
-        self.server.loop.call_later(0.5, self.drain, bridge_live, person_page)
-
-
-def watch_stop(path, server, stop=None, exit=os._exit, sleep=time.sleep, created=None, change=None):
-    """End ComfyUI when the current operator request still owns an empty queue."""
-    announced = False
-    created = process_filetime() if created is None else created
-    while stop is None or not stop.is_set():
-        if path and created and stop_requested(path, created=created):
-            current = server() if callable(server) else server
-            queue = getattr(current, "prompt_queue", None)
-            mutex = getattr(queue, "mutex", None)
-            if hasattr(mutex, "__enter__") and callable(getattr(queue, "get_tasks_remaining", None)):
-                stopped = busy = False
-
-                def finish(record):
-                    nonlocal stopped, busy
-                    if not stop_requested(path, created=created):
-                        return record
-                    # Queue puts and completion take this same mutex. Keep
-                    # both the cohort and the empty queue held through exit.
-                    with mutex:
-                        busy = not queue_empty(current)
-                        if not busy:
-                            LOG.info("[openabstractions] ComfyUI stops after draining its queue")
-                            exit(0)
-                            stopped = True
-                    return record
-
-                try:
-                    change = change or _atomic_change()
-                    change(os.path.splitext(path)[0] + ".json", finish)
-                except Exception as error:
-                    LOG.warning("[openabstractions] ComfyUI could not verify its stop request: %s", error)
-                if stopped:
-                    return
-                if busy and not announced:
-                    announced = True
-                    LOG.info("[openabstractions] OpenAbstractions stops ComfyUI once its current prompt ends")
-        sleep(STOP_POLL_SECONDS)
+                self.pending, self.held = None, ""
 
 
 _started = False
 
 
-def report(environ=None, server=None, stop=None, change=None):
-    """Start the thread that writes the report once ComfyUI listens. Returns
-    False when there is nowhere to write it."""
+def report(environ=None, server=None, change=None):
+    """Write the report once ComfyUI listens: at once when its server already
+    listens, else when PromptServer.start_multi_address returns. Returns False
+    when there is nowhere to write it or this ComfyUI never says it listens."""
     global _started
     folder = oa_folder(environ)
     if folder is None or _started:
         return False
+    instance = server or _server()
+
+    def announce():
+        port = listening_port(instance, _args())
+        if port is None:
+            LOG.warning("[openabstractions] ComfyUI's server said it listens, but its port does not answer")
+            return
+        try:
+            path = write_report(folder, port, comfy_base(), _output_directory(), change=change)
+        except Exception as error:  # the extension never stops ComfyUI from starting
+            LOG.warning("[openabstractions] ComfyUI could not report its port to OpenAbstractions: %s", error)
+            return
+        atexit.register(remove_report, path)
+        LOG.info("[openabstractions] ComfyUI listens on 127.0.0.1:%d for OpenAbstractions", port)
+
+    def started():
+        threading.Thread(target=announce, name="openabstractions-listening", daemon=True).start()
+
+    if listening_port(instance, _args()) is not None:
+        _started = True
+        started()
+        return True
+    original = getattr(instance, "start_multi_address", None)
+    if original is None:
+        LOG.warning("[openabstractions] this ComfyUI does not say when its server listens; OpenAbstractions cannot attach to it")
+        return False
     _started = True
 
-    def wait():
-        while stop is None or not stop.is_set():
-            port = listening_port(server or _server(), _args())
-            if port is not None:
-                try:
-                    path = write_report(folder, port, comfy_base(), _output_directory(), change=change)
-                except Exception as error:  # the extension never stops ComfyUI from starting
-                    LOG.warning("[openabstractions] ComfyUI could not report its port to OpenAbstractions: %s", error)
-                    return
-                atexit.register(remove_report, path)
-                LOG.info("[openabstractions] ComfyUI listens on 127.0.0.1:%d for OpenAbstractions", port)
-                watch_stop(stop_file(environ), lambda: server or _server(), stop=stop)
-                return
-            time.sleep(POLL_SECONDS)
-
-    threading.Thread(target=wait, name="openabstractions-listening", daemon=True).start()
+    async def start_multi_address(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        started()
+        return result
+    instance.start_multi_address = start_multi_address
     return True
 
 

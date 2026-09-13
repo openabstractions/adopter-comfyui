@@ -1,3 +1,7 @@
+SPDX-License-Identifier: AGPL-3.0-or-later
+This patch modifies Comfy-Desktop (https://github.com/Comfy-Org/Comfy-Desktop),
+which is licensed AGPL-3.0-or-later. See LICENSE-AGPL-3.0 and NOTICE.
+
 --- a/src/main/lib/updater.ts
 +++ b/src/main/lib/updater.ts
 @@ -1,42 +1,6 @@

@@ -192,3 +192,35 @@ func TestTheReportIsProvedByTheListenerAndTheFolder(t *testing.T) {
 		t.Fatal("an unreadable owner table served")
 	}
 }
+
+// Tests read a stand-in uninstall registry, empty unless a test registers
+// programs; this computer's own registrations never reach a fixture.
+func init() {
+	registrations = func() ([]registeredProgram, error) { return nil, nil }
+}
+
+// Comfy Desktop installed outside its default folder is found by its
+// uninstall registration, the DisplayIcon program inside InstallLocation; a
+// comfy-named program nobody registered is never guessed.
+func TestComfyDesktopProgramComesFromItsRegistration(t *testing.T) {
+	local := t.TempDir()
+	guessed := filepath.Join(local, "Programs", "MyComfy", "comfy.exe")
+	writeFixture(t, guessed, "")
+	moved := filepath.Join(local, "Apps", "Comfy", "Comfy Desktop.exe")
+	writeFixture(t, moved, "")
+	previous := registrations
+	t.Cleanup(func() { registrations = previous })
+	registrations = func() ([]registeredProgram, error) { return nil, nil }
+	if program := comfyDesktopProgram(local); program != "" {
+		t.Fatalf("an unregistered program was found: %s", program)
+	}
+	registrations = func() ([]registeredProgram, error) {
+		return []registeredProgram{
+			{DisplayName: "Notepad", InstallLocation: filepath.Dir(guessed), DisplayIcon: guessed},
+			{DisplayName: "Comfy Desktop 0.6.2", InstallLocation: `"` + filepath.Dir(moved) + `"`, DisplayIcon: `"` + moved + `",0`},
+		}, nil
+	}
+	if program := comfyDesktopProgram(local); program != moved {
+		t.Fatalf("registered program %q, want %q", program, moved)
+	}
+}

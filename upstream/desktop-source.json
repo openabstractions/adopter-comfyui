@@ -26,7 +26,7 @@
   },
   "patch": {
     "file": "desktop-oa.patch",
-    "sha256": "46b73e9601593884bc0ae755a79dce4df76af73edbaafad6c6e16ff628f06b6b"
+    "sha256": "136993dcaa968124193064ddb7a73a09743626ae9faed539a0bc64c1fe432173"
   },
   "inputs": {
     "src/main/lib/updater.ts": {

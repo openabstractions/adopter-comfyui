@@ -9,7 +9,7 @@ dependencies = [
     "abstraction-ipc",
     "abstraction-facade-client[jobs,storage]",
     "abstraction-asks-protocol",
-    "abstraction-download-request-protocol",
+    "abstraction-download",
     "abstraction-model-protocol",
     "abstraction-inference-protocol",
     "abstraction-router-protocol",

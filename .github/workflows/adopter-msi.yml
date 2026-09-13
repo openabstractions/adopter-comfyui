@@ -1,0 +1,125 @@
+name: Adopter MSI (unsigned)
+run-name: adopter msi unsigned v${{ inputs.version }} core ${{ inputs.core_version }}
+
+# Builds this adopter's MSI unsigned with .installer/produce.py and redist's
+# tooling at an exact commit. redist's app-signing workflow admits this run,
+# signs the planned inner files, packages them from this commit and signs the
+# MSI (owner policy 2026-12-02). No signing secret is used here.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact adopter release version
+        required: true
+        type: string
+      core_version:
+        description: Exact published core version the adopter pins
+        required: true
+        type: string
+      core_pin_sha256:
+        description: Reviewed SHA-256 of the published CorePin
+        required: true
+        type: string
+      redist_sha:
+        description: Exact openabstractions/redist commit whose tooling builds the MSI
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: adopter-msi-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  unsigned:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      GOWORK: 'off'
+      ADOPTER: ${{ github.event.repository.name == 'adopter-comfyui' && 'comfyui' || 'opencode' }}
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Require exact inputs
+        shell: bash
+        env:
+          REDIST_SHA: ${{ inputs.redist_sha }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must be X.Y.Z"; exit 1; }
+          [[ "$REDIST_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "redist_sha must be a full lowercase commit"; exit 1; }
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          repository: openabstractions/redist
+          ref: ${{ inputs.redist_sha }}
+          path: redist
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903
+        with:
+          node-version: '22.23.3'
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: '1.26.5'
+          cache: false
+      - name: Pinned WiX
+        shell: bash
+        run: |
+          python redist/windows/wix_packages.py --dest "$RUNNER_TEMP/wix-packages" --env "$GITHUB_ENV"
+      - name: Select pinned WiX
+        shell: bash
+        run: |
+          dotnet tool install --global wix --version "$WIX_VERSION" --configfile "$WIX_NUGET_CONFIG"
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+      - name: Receive the pinned core's SDK archives
+        if: env.ADOPTER == 'opencode'
+        shell: bash
+        env:
+          CORE_VERSION: ${{ inputs.core_version }}
+          CORE_PIN_SHA256: ${{ inputs.core_pin_sha256 }}
+        run: |
+          python source/.installer/receive_core_inputs.py --version "$CORE_VERSION" --pin-sha256 "$CORE_PIN_SHA256" --out "$RUNNER_TEMP/core"
+          assets=$(python -c "import sys;sys.path.insert(0,'source/.installer');from distribution import inputs as i;p=i.read_pin(sys.argv[1]);print(' '.join('--asset '+a.name for a in p.assets if a.name.endswith('.tgz')))" "$RUNNER_TEMP/core/core-pin.json")
+          python source/.installer/receive_core_inputs.py --version "$CORE_VERSION" --pin-sha256 "$CORE_PIN_SHA256" --out "$RUNNER_TEMP/core" $assets
+          mkdir -p "$RUNNER_TEMP/sdk" && cp "$RUNNER_TEMP"/core/*.tgz "$RUNNER_TEMP/sdk/"
+      - name: ComfyUI plugin inputs, the public OA modules at the pinned core's tag
+        if: env.ADOPTER == 'comfyui'
+        shell: bash
+        env:
+          CORE_VERSION: ${{ inputs.core_version }}
+        run: |
+          produce="python source/.installer/produce.py"
+          common="--adopter $ADOPTER --source source --tools redist --version $VERSION"
+          $produce upstream $common --core-version "$CORE_VERSION" --out "$RUNNER_TEMP/upstream"
+          $produce inputs $common --include-root "$RUNNER_TEMP/upstream/include-root" --out "$RUNNER_TEMP/inputs"
+      - name: Pinned third-party inputs and the lock-bound npm cache
+        if: env.ADOPTER == 'opencode'
+        shell: bash
+        run: |
+          produce="python source/.installer/produce.py"
+          common="--adopter $ADOPTER --source source --tools redist --version $VERSION"
+          $produce upstream $common --out "$RUNNER_TEMP/upstream"
+          $produce dependencies $common --package-set "$RUNNER_TEMP/sdk" --out "$RUNNER_TEMP/npm-cache"
+          $produce inputs $common --package-set "$RUNNER_TEMP/sdk" --node "$RUNNER_TEMP"/upstream/node-*.zip \
+            --parser "$RUNNER_TEMP/upstream/jsonc-parser.tgz" --dependency-cache "$RUNNER_TEMP/npm-cache" --out "$RUNNER_TEMP/inputs"
+      - name: Build the payload and unsigned native files in the MSVC environment
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VS=%%i
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b %errorlevel%
+          python source\.installer\produce.py prepare --adopter %ADOPTER% --source source --tools redist --version %VERSION% --inputs "%RUNNER_TEMP%\inputs\inputs.json" --out unsigned
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: adopter-unsigned-${{ inputs.version }}-${{ github.run_attempt }}
+          path: unsigned/
+          if-no-files-found: error
+          retention-days: 14

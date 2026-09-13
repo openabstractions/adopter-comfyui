@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,14 +36,14 @@ func TestNativeSelfRegistrationCreateOnlyAndTypedResults(t *testing.T) {
 			var out bytes.Buffer
 			calls := 0
 			ctx := context.WithValue(context.Background(), struct{ self bool }{true}, "retained")
-			err := registerSelfWith(ctx, &out, func(got context.Context, request applications.RegisterRequest) (applications.Change, error) {
+			self, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = registerSelfWith(ctx, &out, t.TempDir(), self, currentConnectorImage, func(got context.Context, request applications.RegisterRequest) (applications.Change, error) {
 				calls++
 				if got != ctx || request.ExpectedRevision != "" {
 					t.Fatal("context changed or replacement requested")
-				}
-				self, err := os.Executable()
-				if err != nil {
-					t.Fatal(err)
 				}
 				if same, err := fileid.SameFile(self, request.Program); err != nil || !same {
 					t.Fatal("request did not select this actual image", err)
@@ -70,12 +71,50 @@ func TestNativeSelfRegistrationTransportFailureDoesNotReplay(t *testing.T) {
 	var out bytes.Buffer
 	calls := 0
 	want := errors.New("transport ambiguous")
-	err := registerSelfWith(context.Background(), &out, func(context.Context, applications.RegisterRequest) (applications.Change, error) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = registerSelfWith(context.Background(), &out, t.TempDir(), self, currentConnectorImage, func(context.Context, applications.RegisterRequest) (applications.Change, error) {
 		calls++
 		return applications.Change{}, want
 	})
 	if !errors.Is(err, want) || calls != 1 || out.Len() != 0 {
 		t.Fatalf("calls=%d output=%s error=%v", calls, out.String(), err)
+	}
+}
+
+func TestNativeSelfRegistrationRefusesOAPlacedFolder(t *testing.T) {
+	local := t.TempDir()
+	for _, rel := range []string{oaBuildNativeRoot, oaBuildPortableRoot} {
+		base := portableCopy(t, filepath.Join(local, rel, "fixture"), "not an executable")
+		self := hostConnector(base)
+		var out bytes.Buffer
+		err := registerSelfWith(t.Context(), &out, local, self, func() (string, error) { return self, nil }, func(context.Context, applications.RegisterRequest) (applications.Change, error) {
+			t.Fatal("an OA-placed path reached registration")
+			return applications.Change{}, nil
+		})
+		if !errors.Is(err, refuseNoHost) || out.Len() != 0 {
+			t.Fatalf("result %s, error %v", out.Bytes(), err)
+		}
+	}
+}
+
+func TestNativeSelfRegistrationRefusesALoaderPathAfterTheImageMoved(t *testing.T) {
+	root := t.TempDir()
+	local := filepath.Join(root, "Local")
+	base := portableCopy(t, filepath.Join(root, "host"), "matching fixture bytes")
+	loaded := hostConnector(base)
+	moved := filepath.Join(root, "moved-connector.exe")
+	writeFixture(t, moved, "matching fixture bytes")
+	var out bytes.Buffer
+	err := registerSelfWith(t.Context(), &out, local, loaded, func() (string, error) { return moved, nil },
+		func(context.Context, applications.RegisterRequest) (applications.Change, error) {
+			t.Fatal("an unproved running image reached self-registration")
+			return applications.Change{}, nil
+		})
+	if !errors.Is(err, errRunningConnector) || out.Len() != 0 {
+		t.Fatalf("unproved self-registration result %q, error %v", out.Bytes(), err)
 	}
 }
 
@@ -166,7 +205,7 @@ func TestNativeRelayCancellationOwnership(t *testing.T) {
 	}()
 	select {
 	case <-selectionEntered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testWait(t)):
 		t.Fatal("nil-signal native selection did not enter")
 	}
 	r.signalAll()
@@ -175,7 +214,7 @@ func TestNativeRelayCancellationOwnership(t *testing.T) {
 		if reply["status"] != uintptr(7) {
 			t.Fatalf("selection cancellation: %v", reply)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testWait(t)):
 		t.Fatal("EOF did not join nil-signal native selection")
 	}
 	if signaled[two.value] == 0 || signaled[nilSignal.value] == 0 {
@@ -244,7 +283,7 @@ func TestNativePresenceRefusalEndsBackendAndAdapter(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testWait(t)):
 		t.Fatal("keep did not return after refusal")
 	}
 	select {
@@ -294,7 +333,7 @@ func TestNativeStartupDefersHeavyVerificationAndCoalesces(t *testing.T) {
 	}
 	select {
 	case <-entered:
-	case <-time.After(time.Second):
+	case <-time.After(testWait(t)):
 		t.Fatal("startup not retained")
 	}
 	for i := 0; i < 10; i++ {
@@ -412,7 +451,7 @@ func nativeArmFixture(t *testing.T, ctx context.Context, b *nativeGraphBridge) (
 		b.close()
 		select {
 		case <-finished:
-		case <-time.After(time.Second):
+		case <-time.After(testWait(t)):
 			t.Error("owned ARM fixture did not join")
 		}
 	})
@@ -434,7 +473,7 @@ func TestNativeBrowserWaitsForExactAppliedArmAcknowledgement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testWait(t))
 	defer cancel()
 	ack, result, shown := nativeArmFixture(t, ctx, b)
 	// The node reader has received bytes, but has not installed its ARM yet.
@@ -577,7 +616,7 @@ func TestNativePartialArmFrameEOFUnblocksWithoutCancellingAcceptedStartup(t *tes
 				if err == nil {
 					t.Fatal("partial frame accepted")
 				}
-			case <-time.After(time.Second):
+			case <-time.After(testWait(t)):
 				t.Fatal("partial frame did not unblock on EOF")
 			}
 			select {
@@ -715,10 +754,11 @@ func TestNativeControlClosedOperations(t *testing.T) {
 	s := newNativeStartup(func(context.Context, func()) error { t.Fatal("unexpected backend start"); return nil })
 	defer s.close()
 	var output bytes.Buffer
-	if err := nativeControl(bytes.NewReader([]byte{'P', 'Z'}), &output, s); err == nil {
+	// H, the person's stop, answers U while no served ComfyUI owns a stop.
+	if err := nativeControl(bytes.NewReader([]byte{'P', 'H', 'Z'}), &output, s); err == nil {
 		t.Fatal("foreign control operation accepted")
 	}
-	if output.String() != "I" {
+	if output.String() != "IU" {
 		t.Fatalf("unexpected control output %q", output.String())
 	}
 	if err := nativeControl(bytes.NewReader(nil), io.Discard, s); err != io.EOF {
@@ -749,6 +789,53 @@ func TestNativeMediationFailureRetainsAcceptedLifetime(t *testing.T) {
 	s.close()
 }
 
+// The startup pushes its phase to the adapter: idle first, each change, and
+// a failed start's final phase with its cause code, after which the
+// adapter's graph reader ends. Nothing is read on a timer.
+func TestNativeStartupPushesEachPhaseThenEnds(t *testing.T) {
+	release := make(chan struct{})
+	s := newNativeStartup(func(ctx context.Context, started func()) error {
+		started()
+		<-release
+		return errors.New("backend exited with code 3")
+	})
+	s.setCause("desktop:server_exit")
+	frames := make(chan string, 16)
+	ended := make(chan struct{})
+	go s.pushPhases(context.Background(), func(raw []byte) error { frames <- string(raw); return nil }, func() { close(ended) })
+	next := func() string {
+		t.Helper()
+		select {
+		case frame := <-frames:
+			return frame
+		case <-time.After(testWait(t)):
+			t.Fatal("no phase was pushed")
+			return ""
+		}
+	}
+	if got := next(); got != `{"type":"phase","phase":"I","cause":""}` {
+		t.Fatal(got)
+	}
+	if s.open() != 'A' {
+		t.Fatal("delivery")
+	}
+	// V and R can coalesce into R; R always arrives.
+	for got := next(); got != `{"type":"phase","phase":"R","cause":""}`; got = next() {
+		if got != `{"type":"phase","phase":"V","cause":""}` {
+			t.Fatal(got)
+		}
+	}
+	close(release)
+	if got := next(); got != `{"type":"phase","phase":"F","cause":"desktop:server_exit"}` {
+		t.Fatal(got)
+	}
+	select {
+	case <-ended:
+	case <-time.After(testWait(t)):
+		t.Fatal("the adapter's graph reader did not end after the final phase")
+	}
+}
+
 func TestNativeBackendEndEndsTheHostOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -772,8 +859,23 @@ func TestNativeBackendEndEndsTheHostOnce(t *testing.T) {
 			if tc.retire {
 				s.retire()
 			}
+			// The adapter's E before the start ended ends nothing.
+			if s.adapterEnded() != 'U' {
+				t.Fatal("E ended a running start")
+			}
 			close(release)
 			<-s.done
+			// The adapter says E once it holds the final phase; the host's
+			// end runs on its own goroutine, once however often E comes.
+			for range 2 {
+				if got := s.adapterEnded(); (got == 'A') != tc.ends {
+					t.Fatalf("E answered %c", got)
+				}
+			}
+			for deadline := time.Now().Add(testWait(t)); tc.ends && ended.Load() == 0 && time.Now().Before(deadline); {
+				time.Sleep(time.Millisecond)
+			}
+			// A second end, or one that must not come, has 50 ms to show.
 			time.Sleep(50 * time.Millisecond)
 			if got := ended.Load(); (got == 1) != tc.ends || got > 1 {
 				t.Fatalf("ended %d times, want ends=%v", got, tc.ends)

@@ -52,6 +52,9 @@ const pytorchConfigMember = "standalone-env/Lib/site-packages/oa-pytorch.pth"
 const pytorchConfigTemplate = "# OpenAbstractions Setup names the shared PyTorch engine component here.\n"
 const backendPython = "3.12.10"
 const backendPBS = "20250409"
+const backendPBSDescriptor = "5bfc69d20471d8ebefd3370ddad43fe34e145a0ce0c4b4b2687e8048fd8d6667"
+const backendPythonOrigin = "python.org"
+const backendPSFDescriptor = "d640abaa49c0140d5222cae625389adc1645d55cb80d73188ad7e4c9d82d53b1"
 const configLimit = 64 << 10
 
 const usage = `Private OA ComfyUI backend carrier (Windows).
@@ -236,7 +239,8 @@ type backendManifest struct {
 	Torch        string            `json:"torch_version"`
 	Vision       string            `json:"torchvision_version"`
 	Audio        string            `json:"torchaudio_version"`
-	PBS          string            `json:"pbs_release"`
+	PBS          string            `json:"pbs_release,omitempty"`
+	PythonOrigin string            `json:"python_origin,omitempty"`
 	UV           string            `json:"uv_version"`
 	Requirements string            `json:"vendor_requirements"`
 	VendorText   string            `json:"vendor_requirements_content"`
@@ -361,11 +365,17 @@ func parseManifest(raw []byte) (backendManifest, programfiles.Manifest, error) {
 	if _, e := d.Token(); e != io.EOF {
 		return value, tree, errors.New("trailing manifest value")
 	}
-	names := []string{"id", "version", "build", "archive_base", "files", "comfyui_ref", "comfyui_commit", "python_version", "torch_version", "torchvision_version", "torchaudio_version", "pbs_release", "uv_version", "vendor_requirements", "vendor_requirements_content", "comfyui_requirements_content", "manager_requirements_content", "build_date", "manager", "input_descriptor_sha256", "private_python_seal", "removed_generated_tools", "oa_launcher", "oa_integration", "runtime_files"}
+	names := []string{"id", "version", "build", "archive_base", "files", "comfyui_ref", "comfyui_commit", "python_version", "torch_version", "torchvision_version", "torchaudio_version", "uv_version", "vendor_requirements", "vendor_requirements_content", "comfyui_requirements_content", "manager_requirements_content", "build_date", "manager", "input_descriptor_sha256", "private_python_seal", "removed_generated_tools", "oa_launcher", "oa_integration", "runtime_files"}
 	// One optional adopter profile. Ordinary manifests keep their exact roster.
 	var shape map[string]json.RawMessage
 	if e := json.Unmarshal(raw, &shape); e != nil {
 		return value, tree, e
+	}
+	_, hasPythonOrigin := shape["python_origin"]
+	if hasPythonOrigin {
+		names = append(names, "python_origin")
+	} else {
+		names = append(names, "pbs_release")
 	}
 	if profile, ok := shape["helper_python_config"]; ok {
 		names = append(names, "helper_python_config")
@@ -425,7 +435,9 @@ func parseManifest(raw []byte) (backendManifest, programfiles.Manifest, error) {
 	if e = d.Decode(&value); e != nil {
 		return value, tree, e
 	}
-	if value.ID != "win-amd" || value.Version != "oa-env1" || value.Build != 1 || value.Python != backendPython || value.PBS != backendPBS || value.Manager || len(value.Files) != 0 || value.Ref != value.Commit || !lowerHex(value.Commit, 40) || !digest(value.Descriptor) || !digest(value.Seal.Records) || value.Seal.Startup != "-S; OA launch check before site-packages activation" {
+	validPythonOrigin := hasPythonOrigin && value.PythonOrigin == backendPythonOrigin && value.Descriptor == backendPSFDescriptor ||
+		!hasPythonOrigin && value.PBS == backendPBS && value.Descriptor == backendPBSDescriptor
+	if value.ID != "win-amd" || value.Version != "oa-env1" || value.Build != 1 || value.Python != backendPython || !validPythonOrigin || value.Manager || len(value.Files) != 0 || value.Ref != value.Commit || !lowerHex(value.Commit, 40) || !digest(value.Descriptor) || !digest(value.Seal.Records) || value.Seal.Startup != "-S; OA launch check before site-packages activation" {
 		return value, tree, errors.New("selected backend identity differs")
 	}
 	if value.Seal.Sealed < 0 || value.Seal.Check.Files < 0 || value.Seal.Check.Hashed < 0 {

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,29 +29,36 @@ var desktopIdleGrace = 15 * time.Second
 // desktopIdleEvery is how often the process table is read for it.
 var desktopIdleEvery = 2 * time.Second
 
-// desktopWatch reports, once desktopIdleGrace passed since launched, whether
-// a process of this install runs, through h.idle. It reads the process table
-// at most once per desktopIdleEvery and reports changes only.
-func (h *host) desktopWatch(launched time.Time) func() {
-	var checked time.Time
+// watchDesktopIdle reports, once desktopIdleGrace passed since launched,
+// whether a process of this install runs, through h.idle, until ctx ends. It
+// reads the process table once per desktopIdleEvery and reports changes only.
+func (h *host) watchDesktopIdle(ctx context.Context, launched time.Time) {
+	if h.idle == nil {
+		return
+	}
+	select {
+	case <-time.After(time.Until(launched.Add(desktopIdleGrace))):
+	case <-ctx.Done():
+		return
+	}
+	ticker := time.NewTicker(desktopIdleEvery)
+	defer ticker.Stop()
 	reported, idle := false, false
-	return func() {
-		now := time.Now()
-		if h.idle == nil || now.Sub(launched) < desktopIdleGrace || now.Sub(checked) < desktopIdleEvery {
+	for {
+		if running := h.installRunning(); !reported || idle != !running {
+			reported, idle = true, !running
+			if idle {
+				h.events.log(nativeLevelInfo, "Comfy Desktop is open, but no ComfyUI install runs in it; OpenAbstractions waits for the person to start ComfyUI in Comfy Desktop", nil)
+			} else {
+				h.events.log(nativeLevelInfo, "ComfyUI is starting in Comfy Desktop", nil)
+			}
+			h.idle(idle)
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
 			return
 		}
-		checked = now
-		running := h.installRunning()
-		if reported && idle == !running {
-			return
-		}
-		reported, idle = true, !running
-		if idle {
-			h.events.log(nativeLevelInfo, "Comfy Desktop is open, but no ComfyUI install runs in it; OpenAbstractions waits for the person to start ComfyUI in Comfy Desktop", nil)
-		} else {
-			h.events.log(nativeLevelInfo, "ComfyUI is starting in Comfy Desktop", nil)
-		}
-		h.idle(idle)
 	}
 }
 

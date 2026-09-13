@@ -44,13 +44,12 @@ LOG = logging.getLogger("openabstractions")
 # A model smaller than this is not leased: the Windows instrument reports no
 # row below it (abstraction-resource RES-T2).
 FLOOR_BYTES = 256 << 20
-# card_load waits for other holders to yield; the connector bounds it at 120 s.
-LOAD_SECONDS = 130.0
+# How long card_load and prompt_begin wait for other holders to yield before
+# ComfyUI goes on without them (fail open). Each line carries its wait as
+# timeout_ms, and the connector answers within it.
+LOAD_SECONDS = 120.0
 SHORT_SECONDS = 10.0
 WAIT_MS = 20000
-# How long a free waits for the running prompt to reach a boundary.
-FREE_SECONDS = 25.0
-RETRY_SECONDS = 5.0
 
 
 class Unavailable(Exception):
@@ -66,7 +65,7 @@ def relay_call(op, seconds, **fields):
     if library is None:
         raise Unavailable("the relay runs on Windows")
     try:
-        reply = library._current().call(op, seconds, **fields)
+        reply = library._current().call(op, seconds, timeout_ms=int(seconds * 1000), **fields)
     except (oa_relay.Lost, TimeoutError, OSError, ValueError) as error:
         raise Unavailable(str(error) or type(error).__name__) from None
     if reply.get("status") != 0:
@@ -90,6 +89,11 @@ class Lease:
         self.parked = None
         self.said = set()
         self.stopped = threading.Event()
+        # answered is set while the relay answers card lines: the free thread
+        # waits on it after a line the relay did not answer, and the next
+        # load or prompt line that is answered wakes it.
+        self.answered = threading.Event()
+        self.answered.set()
 
     # -- what ComfyUI holds --------------------------------------------------
 
@@ -138,10 +142,18 @@ class Lease:
 
     def _send(self, op, seconds=SHORT_SECONDS, **fields):
         try:
-            return self.call(op, seconds, **fields)
+            reply = self.call(op, seconds, **fields)
         except Unavailable as error:
-            self._say("unavailable", "ComfyUI loads without OpenAbstractions leases: %s" % error)
+            self.answered.clear()
+            self._say("unavailable:%s" % error, "ComfyUI loads without OpenAbstractions leases: %s" % error)
             return None
+        self.answered.set()
+        return reply
+
+    def stop(self):
+        """End the free thread."""
+        self.stopped.set()
+        self.answered.set()
 
     # -- load ------------------------------------------------------------------
 
@@ -258,8 +270,12 @@ class Lease:
         self._send("card_freed", request=request.get("request"), ok=bool(ok))
 
     def _between_prompts(self, request):
-        """Free one model asked while no prompt waits at a load point."""
-        deadline = time.monotonic() + FREE_SECONDS
+        """Free one model asked while no prompt waits at a load point, within
+        the request's within_ms, the connector's wait for the answer."""
+        within = request.get("within_ms")
+        if not isinstance(within, int) or isinstance(within, bool) or within < 0:
+            within = 0
+        deadline = time.monotonic() + within / 1000.0
         while time.monotonic() < deadline:
             with self.lock:
                 parked = self.parked
@@ -279,7 +295,9 @@ class Lease:
         while not self.stopped.is_set():
             reply = self._send("card_free_wait", WAIT_MS / 1000.0 + SHORT_SECONDS, ms=WAIT_MS)
             if reply is None:
-                self.stopped.wait(RETRY_SECONDS)
+                # _send logged why. The relay starts again with the next
+                # load or prompt line, and its answer resumes this wait.
+                self.answered.wait()
                 continue
             for sentence in reply.get("told") or []:
                 if isinstance(sentence, str):
@@ -292,7 +310,9 @@ class Lease:
 
     def prompt(self, run, *args, **kwargs):
         """Run one prompt: OA waits for its end before it frees a model it uses."""
-        self._send("prompt_begin", LOAD_SECONDS)
+        reply = self._send("prompt_begin", LOAD_SECONDS)
+        if reply is not None and reply.get("held") is False:
+            self._say("unheld", str(reply.get("reason")))
         try:
             with self.run:
                 return run(*args, **kwargs)

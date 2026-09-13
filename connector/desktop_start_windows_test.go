@@ -44,7 +44,7 @@ func TestDesktopServerRequiresBreakawayFromOuterJob(t *testing.T) {
 		}
 		gate := filepath.Join(t.TempDir(), "released")
 		server, err := startDesktopServer(desktopLaunch{Program: self, Args: []string{selector},
-			Env: []string{modeEnv + "=child", releaseEnv + "=" + gate}}, filepath.Join(t.TempDir(), "server.log"))
+			Env: []string{modeEnv + "=child", releaseEnv + "=" + gate}}, outputLaunchID(), nil, nil)
 		if server != nil {
 			created, alive := liveProcess(server.launcher.PID)
 			if !alive || strconv.FormatUint(created, 10) != server.launcher.Created {
@@ -178,7 +178,7 @@ func serveOnce(t *testing.T, h *host, ctx context.Context) <-chan error {
 	case <-ready:
 	case err := <-done:
 		t.Fatalf("not served: %v", err)
-	case <-time.After(60 * time.Second):
+	case <-time.After(testWait(t)):
 		t.Fatal("ComfyUI was not served")
 	}
 	return done
@@ -224,9 +224,11 @@ func desktopFixtureCanBreakAway(t *testing.T) bool {
 // install's server headless with the command Desktop's files give, records
 // the processes it started, serves it, and leaves it running when the
 // connector ends. A later connector attaches to it. When Comfy Desktop then
-// runs the install, the connector asks OA's server to stop, stops it by PID
-// after the grace, and attaches to Desktop's, whose command it remembers for
-// the next start (ruling 2026-11-12, points 1, 3 and 4).
+// runs the install, the connector tells OA's server's node over the node
+// channel, the node ends it, and the connector attaches to Desktop's, whose
+// command it remembers for the next start (ruling 2026-11-12, points 1, 3 and
+// 4). Nothing but the start record is written in the started folder (ruling
+// 2026-11-26 person-call-marker, point 2).
 func TestOpenStartsAComfyDesktopInstallsServerAndDesktopTakesOver(t *testing.T) {
 	args := "--enable-manager --preview-method 'auto'"
 	f := newComfyDesktopFixture(t, &args)
@@ -239,7 +241,7 @@ func TestOpenStartsAComfyDesktopInstallsServerAndDesktopTakesOver(t *testing.T) 
 	if !desktopFixtureCanBreakAway(t) {
 		// Release SOURCE encloses the test in a Job that retains its children.
 		// Open must refuse this retained launch before it records or serves a backend.
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testWait(t))
 		defer cancel()
 		err := h.start(ctx, func() { t.Error("served after breakaway was denied") })
 		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
@@ -298,7 +300,7 @@ func TestOpenStartsAComfyDesktopInstallsServerAndDesktopTakesOver(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(testWait(t)):
 		t.Fatal("the host did not end")
 	}
 	if err := getQueue(port); err != nil {
@@ -306,7 +308,8 @@ func TestOpenStartsAComfyDesktopInstallsServerAndDesktopTakesOver(t *testing.T) 
 	}
 
 	// A later connector attaches to the server OA started.
-	startedStopGrace, desktopEvery = time.Second, 100*time.Millisecond
+	// The grace backstop stays out of reach: the node ends OA's server.
+	startedStopGrace, desktopEvery = time.Hour, 100*time.Millisecond
 	t.Cleanup(func() { startedStopGrace, desktopEvery = 5*time.Minute, 2*time.Second })
 	h2, seen2 := f.host(t)
 	ctx2, cancel2 := context.WithCancel(context.Background())
@@ -317,7 +320,7 @@ func TestOpenStartsAComfyDesktopInstallsServerAndDesktopTakesOver(t *testing.T) 
 	}
 
 	// Comfy Desktop starts the install: its comfy-procs record names its
-	// process. The connector asks OA's server to stop, then stops it by PID.
+	// process. The connector tells OA's server's node, which ends it.
 	desktopArgs := []string{"-s", `ComfyUI\main.py`, "--feature-flag", "show_signin_button=true", "--enable-assets", "--enable-manager"}
 	desktop := exec.Command(venvPython(f.installPath), desktopArgs...)
 	desktop.Dir = f.installPath
@@ -340,20 +343,22 @@ func TestOpenStartsAComfyDesktopInstallsServerAndDesktopTakesOver(t *testing.T) 
 	}
 	t.Cleanup(func() { _ = desktop.Process.Kill(); _, _ = desktop.Process.Wait() })
 	desktopRecord()
-	waitFile(t, stopFile(f.local, comfyApplication))
-	stop, _ := os.ReadFile(stopFile(f.local, comfyApplication))
-	if !strings.Contains(string(stop), `"processes":[{"pid":`+strconv.Itoa(server.PID)+`,"created":"`+server.Created+`"}]`) {
-		t.Fatalf("stop request %s", stop)
-	}
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+	for deadline := time.Now().Add(testWait(t)); ; time.Sleep(50 * time.Millisecond) {
+		entries, _ := os.ReadDir(startedFolder(f.local))
+		for _, entry := range entries {
+			// The start record and its compare-and-swap lock.
+			if !strings.HasPrefix(entry.Name(), comfyApplication+".json") {
+				t.Fatalf("the takeover wrote %s in OA's started folder", entry.Name())
+			}
+		}
 		if _, alive := liveProcess(server.PID); !alive {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("OA's server outlived the takeover's grace")
+			t.Fatal("OA's server outlived Comfy Desktop's takeover")
 		}
 	}
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+	for deadline := time.Now().Add(testWait(t)); ; time.Sleep(100 * time.Millisecond) {
 		if next, _ := served(t, h2); next != 0 && next != port && !h2.headless.Load() {
 			break
 		}
@@ -368,7 +373,7 @@ func TestOpenStartsAComfyDesktopInstallsServerAndDesktopTakesOver(t *testing.T) 
 		t.Fatal("the started record outlived OA's server")
 	}
 	// Desktop's command is remembered for the next start.
-	for deadline := time.Now().Add(10 * time.Second); !regularFile(rememberedFile(f.local, "inst-1794424347439")); time.Sleep(50 * time.Millisecond) {
+	for deadline := time.Now().Add(testWait(t)); !regularFile(rememberedFile(f.local, "inst-1794424347439")); time.Sleep(50 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("Desktop's command was not remembered")
 		}
@@ -379,6 +384,90 @@ func TestOpenStartsAComfyDesktopInstallsServerAndDesktopTakesOver(t *testing.T) 
 	}
 	cancel2()
 	<-done2
+}
+
+// Comfy Desktop's takeover of a server OA started reaches that server's node
+// over the verified node channel. The node ends the server, the connector
+// writes nothing in OA's started folder besides the start record, and it
+// waits for Desktop's ComfyUI (ruling 2026-11-26 person-call-marker, point 2).
+// The server is a stand-in the test starts, so the test needs no Job
+// breakaway.
+func TestDesktopsTakeoverReachesTheNodeOverItsChannel(t *testing.T) {
+	f := newComfyDesktopFixture(t, nil)
+	standInEnvironment(t, f.report, f.base)
+	// The stand-in holds a launch key: it is a server OA started.
+	t.Setenv(agentStopEnvironment, "fixture-launch-key")
+	comfy := startStandIn(t)
+	waitFile(t, f.report)
+	created, alive := liveProcess(comfy.Process.Pid)
+	if !alive {
+		t.Fatal("the stand-in server is not running")
+	}
+	rec := startedRecord{V: 1, Application: comfyApplication, Title: "ComfyUI", StartedUnixMs: time.Now().UnixMilli(),
+		Processes: []startedProcess{{PID: comfy.Process.Pid, Created: strconv.FormatUint(created, 10)}}}
+	if err := writeStarted(f.local, rec); err != nil {
+		t.Fatal(err)
+	}
+	// The grace backstop stays out of reach: the node ends OA's server.
+	startedStopGrace, desktopEvery = time.Hour, 100*time.Millisecond
+	t.Cleanup(func() { startedStopGrace, desktopEvery = 5*time.Minute, 2*time.Second })
+	h, seen := f.host(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := serveOnce(t, h, ctx)
+	if !h.headless.Load() {
+		t.Fatal("OA's server is not served as the server OA started")
+	}
+
+	// Comfy Desktop runs the install: its comfy-procs record names its process.
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	desktop := exec.Command(self)
+	desktop.Env = append(os.Environ(), "OA_STANDIN_COMFY=", "OA_STANDIN_SLEEP=1")
+	if err := desktop.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = desktop.Process.Kill(); _, _ = desktop.Process.Wait() })
+	born, _ := liveProcess(desktop.Process.Pid)
+	proc, _ := json.Marshal(map[string]any{"v": 1, "sessionKey": "session-1", "installationId": "inst-1794424347439",
+		"installPath": f.installPath, "childPid": desktop.Process.Pid, "desktopPid": os.Getpid(), "port": 8188,
+		"spawnedAt": time.Now().UnixMilli(), "desktopStartTime": nil, "childStartTime": strconv.FormatUint(born, 10)})
+	writeFixture(t, filepath.Join(f.state, "comfy-procs", "session-1.json"), string(proc))
+
+	for deadline := time.Now().Add(testWait(t)); ; time.Sleep(20 * time.Millisecond) {
+		entries, _ := os.ReadDir(startedFolder(f.local))
+		for _, entry := range entries {
+			// The start record and its compare-and-swap lock.
+			if !strings.HasPrefix(entry.Name(), comfyApplication+".json") {
+				t.Fatalf("the takeover wrote %s in OA's started folder", entry.Name())
+			}
+		}
+		if _, alive := liveProcess(comfy.Process.Pid); !alive {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the node of OA's server was not told of Comfy Desktop's takeover")
+		}
+	}
+	for deadline := time.Now().Add(testWait(t)); !seen.has('Y'); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the connector did not wait for Desktop's ComfyUI; phases %q", seen.seen)
+		}
+	}
+	if _, ok := readStarted(f.local, comfyApplication); ok {
+		t.Fatal("the started record outlived OA's server")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(testWait(t)):
+		t.Fatal("the host did not end")
+	}
 }
 
 // While Comfy Desktop's own program runs, open starts nothing beside it and
@@ -451,19 +540,21 @@ func TestTheControlCarriesStartPhasesAndCause(t *testing.T) {
 }
 
 // The phases after launching come from the server's output, and a failed
-// start's cause is its last line, a partial last line included.
+// start's cause is its last line.
 func TestTheServerOutputGivesPhaseAndLastLine(t *testing.T) {
-	file := filepath.Join(t.TempDir(), "server.log")
-	writeFixture(t, file, "")
-	l := newServerLog(file)
+	l := newServerLog()
+	l.end()
 	if l.phase() != 'L' || l.lastLine() != "" {
 		t.Fatal("an empty output is not launching")
 	}
-	writeFixture(t, file, "[assets] --enable-assets passed\r\nTotal VRAM 8192 MB\r\n")
+	l.add("[assets] --enable-assets passed")
+	l.add("Total VRAM 8192 MB")
 	if l.phase() != 'K' || l.lastLine() != "Total VRAM 8192 MB" {
 		t.Fatalf("custom nodes phase %q %q", l.phase(), l.lastLine())
 	}
-	writeFixture(t, file, "[assets] --enable-assets passed\r\nTotal VRAM 8192 MB\r\nStarting server\n\nOSError: [Errno 10048] address in use")
+	l.add("Starting server")
+	l.add("  ")
+	l.add("OSError: [Errno 10048] address in use")
 	if l.phase() != 'W' || l.lastLine() != "OSError: [Errno 10048] address in use" {
 		t.Fatalf("listening phase %q %q", l.phase(), l.lastLine())
 	}

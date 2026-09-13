@@ -19,11 +19,19 @@ LOG = logging.getLogger("abstraction")
 # from: it carries the "OA downloads" sidebar tab. The tab reads
 # GET /abstraction/jobs and says so when that route is not served.
 from .oa_image import OAImageGenerate
-from .oa_video import OAVideoGenerate
+from .oa_video import OAVideoGenerate, OAVideoLTX25Generate
 
-NODE_CLASS_MAPPINGS = {"OAImageGenerate": OAImageGenerate, "OAVideoGenerate": OAVideoGenerate}
+NODE_CLASS_MAPPINGS = {
+    "OAImageGenerate": OAImageGenerate,
+    "OAVideoGenerate": OAVideoGenerate,
+    "OAVideoLTX25Generate": OAVideoLTX25Generate,
+}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "OAVideoGenerate": "OA: Text to Video",
+    "OAVideoLTX25Generate": "OA: LTX-2.5 Text to Video",
+}
 WEB_DIRECTORY = "./web"
-__all__ = ["NODE_CLASS_MAPPINGS", "WEB_DIRECTORY"]
+__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
