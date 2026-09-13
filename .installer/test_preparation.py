@@ -564,6 +564,7 @@ class BuilderInputTests(unittest.TestCase):
         # This class receives the retained Desktop variant, independently of
         # the current source-selected native archive route.
         self.policy['distribution']='oa-custom-desktop'
+        self.policy['signing_policy']=self.build.pin(self.root/'certum_simplysign.json')
         # Inert fixture inputs; these are not authenticated build or signer evidence.
         self.policy['build_inputs']={name:dict(sha256='1'*64,bytes=1) for name in self.build.DESKTOP_BUILD_INPUTS}
         (source/'desktop-host.json').write_text(json.dumps(self.policy))
@@ -883,6 +884,14 @@ class BuilderInputTests(unittest.TestCase):
         self.receipt.write_text(json.dumps(self.declared))
         with self.assertRaisesRegex(ValueError,'member differs'):
             self.build.custom_desktop_binding(self.input,frozen,self.root/'certum_simplysign.json',expected_source='a'*40,expected_run=101,expected_attempt=2)
+    def test_historical_fixture_binds_copied_policy_and_refuses_later_change(self):
+        selected=self.root/'certum_simplysign.json'
+        self.assertEqual(self.policy['signing_policy'],self.build.pin(selected))
+        self.binding()
+        selected.write_bytes(selected.read_bytes()+b'\n')
+        with self.assertRaisesRegex(ValueError,'Desktop signing policy changed'):
+            self.binding()
+
     def test_policy_identity_and_native_closure_cannot_be_redefined_by_receipt(self):
         original=json.loads(json.dumps(self.declared))
         for field in ('source_policy','build_inputs','identity'):
